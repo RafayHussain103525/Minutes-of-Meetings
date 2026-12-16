@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
+from html import escape
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from config.settings import Settings, get_settings
@@ -57,6 +59,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # The upload dashboard. Mounted last so /api/v1 and /healthz win the match.
     if _STATIC_DIR.is_dir():
+
+        @app.get("/", include_in_schema=False)
+        def dashboard() -> HTMLResponse:
+            """Serve the dashboard and inject the optional test-stack banner."""
+            html = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+            banner = settings.ui_banner.strip()
+            if banner:
+                badge = (
+                    '<div class="test-banner" role="status">'
+                    f"[TEST] {escape(banner)}</div>"
+                )
+                html = html.replace("<!-- UI_BANNER -->", badge)
+            return HTMLResponse(html)
+
         app.mount("/", StaticFiles(directory=_STATIC_DIR, html=True), name="dashboard")
 
     return app

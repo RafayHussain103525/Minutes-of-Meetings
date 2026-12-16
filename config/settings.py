@@ -227,6 +227,20 @@ class ASRSettings(_Section):
     # One request per window: a 157 s speaker track in one call is one long
     # decode and the model starts summarizing instead of transcribing.
     audio_llm_max_clip_s: float = 30.0
+    # Deterministic verbatim transcription (GBNF/sampling near zero).
+    audio_llm_temperature: float = 0.1
+    # Gemma 4 thinks by default; empty omits the field (Qwen3-Omni has no
+    # reasoning mode and does not need it).
+    audio_llm_reasoning_effort: str = ""
+    # Comma-separated domain terms injected into Stage 6 and Stage 7 prompts.
+    domain_glossary: str = ""
+    # Pause-aware chunking (Silero VAD gaps or RMS energy minimum). The hard
+    # ceiling stays under 30 s: llama.cpp clips the incomplete tail past 30 s.
+    audio_llm_chunk_target_min_s: float = 18.0
+    audio_llm_chunk_target_max_s: float = 26.0
+    audio_llm_chunk_soft_max_s: float = 28.0
+    audio_llm_chunk_hard_max_s: float = 29.5
+    audio_llm_chunk_edge_pad_s: float = 0.15
     # Diarized turns on a meeting table are often under a second long, and a
     # 0.7 s clip carries no context: the measured 2B model answered a 0.7 s
     # Urdu turn with one invented word. Bridging pauses up to this gap gives
@@ -322,7 +336,7 @@ class LLMSettings(_Section):
 
     # "ollama"     host Ollama, qwen3:32b Q4_K_M GGUF, 12 threads
     # "ort_genai"  onnxruntime-genai INT4 CPU folder (no server, no GGUF)
-    backend: Literal["ollama", "ort_genai", "openai_compatible"] = "ollama"
+    backend: Literal["ollama", "ort_genai", "openai_compatible", "openai_compat"] = "ollama"
     provider: Literal["vllm", "ollama", "openai_compatible"] = "vllm"
     # vLLM: http://127.0.0.1:8000/v1 ; Ollama: http://127.0.0.1:11434
     base_url: str = "http://127.0.0.1:8000/v1"
@@ -354,6 +368,15 @@ class LLMSettings(_Section):
     # asks for ~1600 tokens: inside the cap, and 1600 / 1.68 tok/s = 952 s,
     # inside the 1800 s budget.
     max_chars_per_chunk: int = 2_000
+    # Turns per Stage 7 pass-1 call (0 = only the character budget applies).
+    # A 2-hour meeting is ~1,000 turns: ~30 turns per call keeps every JSON
+    # answer short enough not to truncate.
+    romanisation_turns_per_batch: int = 0
+    # Single-pass minutes while the estimated prompt fits this many tokens
+    # (0 = old behaviour: single pass up to max_chars_per_chunk * 3 chars).
+    # With a 65K context (Qwen3-Omni) a 1-2 hour transcript (~20K-35K tokens)
+    # is written in one pass; longer input falls back to map-reduce.
+    minutes_single_pass_max_tokens: int = 0
     # Language of the minutes. "auto" detects it from the dialogue text
     # (src/utils/language.py): Urdu script -> Urdu minutes, Latin script with
     # Roman Urdu function words -> Roman Urdu/Hinglish, otherwise English. The
@@ -408,6 +431,8 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "audio-intelligence"
+    # Optional dashboard banner (test stacks set it; production leaves it empty).
+    ui_banner: str = ""
     environment: Literal["dev", "prod"] = "dev"
     log_level: str = "INFO"
     log_json: bool = True

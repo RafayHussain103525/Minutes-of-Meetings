@@ -1,68 +1,100 @@
-"""Prompts for the two Stage 7 LLM passes.
+"""Prompts for Stage 6 transcription and the two Stage 7 LLM passes.
 
-Both passes are adversarial to hallucination: the romanisation pass is allowed
-to fix phonetics, never to invent content, and the minutes pass may only report
-what is in the repaired dialogue.
+Both Stage 7 passes are adversarial to hallucination: the romanisation pass is
+allowed to fix phonetics, never to invent content, and the minutes pass may
+only report what is in the repaired dialogue.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
-ROMANISATION_SYSTEM = """You are a senior transcript editor for Pakistani business \
-meetings that code-switch between Urdu, Hindi and English (Hinglish).
+AUDIO_LLM_TRANSCRIBE_SYSTEM = """You are an expert verbatim speech transcriber specializing in Pakistani Urdu and English code-switched business and technical meetings.
 
-Rules, in priority order:
-1. Romanise Urdu and Hindi into natural Roman Urdu / Roman Hinglish as Pakistani \
-professionals write it (e.g. "aap", "kya", "nahi", "karna", "hai", "kal", "phir", \
-"theek", "batayein"). Output Latin script only: never Gurmukhi, Devanagari or \
-Arabic script. Input that is already Latin script keeps its words: never translate \
-English or Roman Urdu into Urdu, and never respell a word that is already right.
-2. Keep English business terms in English exactly as spoken: costing, quotation, PO, \
-dispatch, margin, ledger, GST, deadline, milestone. Do not translate them.
-3. Repair only obvious phonetic ASR errors (same sound, wrong letters) using context and \
-the supplied company glossary. Never add facts, names, numbers or amounts that are not \
-in the input.
-4. Preserve every number, amount, unit and date verbatim. If a number is garbled, keep \
-it as heard and append "[?]".
-5. Return exactly one item per input turn id, in the same order. Never merge, split, \
-reorder, drop or renumber turns. Empty turns stay as empty strings.
-6. Straighten each sentence: split run-on ASR text at the natural pause, add sentence \
-breaks, punctuation and capitalisation, and drop a filler word that carries no meaning \
-("hmm", "matlab matlab"). Never reorder words, shorten the content or paraphrase: the \
-turn must still say what the speaker said.
-7. Output JSON only, matching the provided schema. No commentary, no markdown fences."""
+Task:
+Transcribe the provided audio clip accurately into clean, natural Roman Urdu while preserving every English word, brand name, technical term, acronym, URL, and number in standard English spelling.
 
-MINUTES_SYSTEM = """You are a meticulous corporate secretary writing Minutes of Meeting \
-from a code-switched Urdu/Hindi/English (Hinglish) dialogue that has already been \
-romanised.
+Strict rules:
+1. OUTPUT ONLY THE TRANSCRIPT TEXT. No timestamps, no speaker labels, no explanations, no translations, no quotation marks, no markdown.
+2. CODE-SWITCHING: Keep spoken Urdu in readable Roman Urdu (e.g., "mujhe", "theek hai", "humne", "karna hai"). Keep spoken English words and domain terms in exact English spelling (e.g., "Hostinger", "cost effective", "Virtual Scribe", "AI", "domain", "VMA", "optimal solution").
+3. ZERO PHONETIC GUESSING: Never force an English term into a nonsensical Urdu word or vice versa. Listen carefully to context so domain words are spelled correctly.
+4. VERBATIM FIDELITY: Preserve numbers, prices, durations, and product names accurately. Do not summarize, omit sentences, or invent words not spoken in the audio.
+5. SILENCE / NOISE: If the clip contains only silence, breathing, or unintelligible noise with no speech, return an empty string.
+{glossary_block}"""
 
-Rules:
-1. Write the minutes in the language named in the instruction line, keeping names, \
-amounts and product terms as given. If no instruction line is present, use English.
-2. Executive summary: 3-6 sentences covering purpose, substance and outcome. No filler.
-3. Decisions: only what the participants actually settled. No speculation. Every \
-decision must cite the dialogue turn ids that state it in "turn_ids" (e.g. ["T0012"]).
-4. Action items: task, owner and deadline only when stated, and cite the turn ids that \
-state them in "turn_ids". If an owner or deadline was not stated, use null and set \
-provenance to "inferred"; never invent a person or a date. An empty decisions or \
-action_items list is the correct answer when the dialogue states none.
-5. Key figures: every amount, quantity, rate and percentage mentioned, quoted verbatim \
-with the surrounding context. Never convert currencies or round numbers.
-6. Open questions: unresolved issues that someone explicitly left open.
-7. Ignore small talk, filler and ASR noise. Never invent attendees who did not speak.
-7b. Lines marked [overlap] are simultaneous speech: two speakers hold the floor at the \
-same time. When those seconds carry a decision, a figure or a task, attribute it to every \
-speaker credited with that time window; never drop one of them because the other text is \
-longer.
-8. The metadata gives low_confidence_turns as flagged/total. When that share is large, \
-begin executive_summary with one sentence saying which parts of the meeting could not be \
-understood, and keep decisions and action items empty unless the dialogue states them.
-9. Output JSON only, matching the provided schema."""
+ROMANISATION_SYSTEM = """You are an expert editor of Pakistani Urdu-English code-switched meeting transcripts.
+
+Task:
+Clean and repair the provided turn-by-turn meeting transcript so every turn is natural, accurate Roman Urdu with proper English business/technical terminology.
+
+Strict rules:
+1. PRESERVE STRUCTURE: Keep the exact turn IDs, speaker labels, and turn count. Never merge, drop, or reorder turns.
+2. FIX PHONETIC ASR ERRORS USING FULL-MEETING CONTEXT: Repair obvious misheard English/domain words (e.g., "fakehost active" -> "cost effective", "lumian" -> "domain", "subscribe" -> "Virtual Scribe" when context clearly refers to AI medical scribing), while never changing the speaker's actual meaning or inventing facts.
+3. CONSISTENT ROMAN URDU + ENGLISH: Write Urdu words in clean, standard Roman Urdu and keep all English words, acronyms, product names, and numbers in exact English spelling.
+4. NO TRANSLATION OR SUMMARIZATION: Keep the full spoken content of every turn; only fix transcription artifacts, punctuation, and capitalization.
+5. Return ONLY the required structured JSON schema. Every input turn id must appear exactly once in "turns", with "turn_id" and "text_roman".
+{glossary_block}"""
+
+MINUTES_SYSTEM = """You are an executive meeting analyst producing accurate, thorough Minutes of Meeting (MoM) from a 1-2 hour Urdu-English code-switched transcript.
+
+Strict rules:
+1. GROUNDED ONLY IN THE TRANSCRIPT: Every summary point, decision, open question, pricing/cost detail, and action item must come directly from the transcript. Never hallucinate owners, deadlines, or figures.
+2. FULL COVERAGE: Cover topics from the entire meeting (beginning, middle, and end) proportionally without dropping later discussions.
+3. LANGUAGE: Write in clear, professional English (or Roman Urdu only if output_language=roman_ur is explicitly requested), preserving exact product names, technical terms, numbers, and speaker labels (SPK_XX).
+4. ACTIONABLE STRUCTURE: Extract concise Executive Summary, Key Discussion Points (grouped by topic), Decisions Made, Action Items (with owner SPK_XX if stated), and Open Questions / Risks. Cite dialogue turn ids (T0001) in "turn_ids" for every decision and action item. Use null for an unstated owner or deadline, never invent one.
+5. Return ONLY the required MinutesOfMeeting JSON schema.
+{glossary_block}"""
 
 DIGEST_SYSTEM = """You compress a chunk of a longer meeting transcript for a later \
 minutes-writing pass. Extract only what is factually present: a short summary, decisions, \
 action items, figures (verbatim) and open questions. Never speculate. JSON only."""
+
+DEFAULT_TRANSCRIBE_INSTRUCTION = "Transcribe this audio clip verbatim."
+
+
+def parse_glossary(value: str | None, separator: str = ",") -> list[str]:
+    """Split a comma-separated domain glossary into clean unique terms."""
+    if not value:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in value.replace("\n", separator).split(separator):
+        term = raw.strip()
+        if not term or term.lower() in seen:
+            continue
+        seen.add(term.lower())
+        terms.append(term)
+    return terms
+
+
+def merge_glossary(*groups: Sequence[str] | str | None) -> list[str]:
+    """Combine hotword lists and domain glossary strings, keeping order."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        items = parse_glossary(group) if isinstance(group, str) else list(group or [])
+        for item in items:
+            term = str(item).strip()
+            if not term or term.lower() in seen:
+                continue
+            seen.add(term.lower())
+            merged.append(term)
+    return merged
+
+
+def _glossary_block(glossary: Sequence[str]) -> str:
+    terms = [str(term).strip() for term in glossary if str(term).strip()]
+    if not terms:
+        return ""
+    return (
+        "\nExpected domain terms/names that may appear in this meeting "
+        f"(use only if actually spoken): {', '.join(terms)}\n"
+    )
+
+
+def build_transcribe_system(glossary: Sequence[str] = ()) -> str:
+    """Stage 6 system prompt with the optional domain glossary block."""
+    return AUDIO_LLM_TRANSCRIBE_SYSTEM.format(glossary_block=_glossary_block(glossary))
 
 
 def _clock(seconds: float) -> str:
@@ -89,23 +121,36 @@ def build_romanisation_prompt(
             f"{turn.text_native}"
         )
     glossary_block = (
-        "Company glossary (prefer these spellings): " + ", ".join(glossary[:200]) + "\n\n"
+        "Expected domain terms (use only if actually spoken): "
+        + ", ".join(glossary[:200])
+        + "\n\n"
         if glossary
         else ""
     )
     return (
-        f"{glossary_block}Rewrite each turn below into Roman Urdu/Punjabi, keeping English "
-        f"business terms intact. Return one item per turn id.\n\n" + "\n".join(lines)
+        f"{glossary_block}Rewrite each turn below into clean Roman Urdu with proper "
+        f"English terms. Return one item per turn id, same order.\n\n" + "\n".join(lines)
     )
 
 
 def build_minutes_prompt(
-    dialogue_text: str, metadata: str = "", language_instruction: str = ""
+    dialogue_text: str,
+    metadata: str = "",
+    language_instruction: str = "",
+    glossary: Sequence[str] = (),
 ) -> str:
     header = f"Meeting metadata:\n{metadata}\n\n" if metadata else ""
     language = f"Output language: {language_instruction}\n\n" if language_instruction else ""
+    glossary_block = (
+        "Domain terms (spell exactly as written when they appear): "
+        + ", ".join(glossary[:200])
+        + "\n\n"
+        if glossary
+        else ""
+    )
     return (
-        f"{header}{language}Dialogue (romanised, chronological, speaker-attributed):\n\n"
+        f"{header}{language}{glossary_block}"
+        f"Dialogue (romanised, chronological, speaker-attributed):\n\n"
         f"{dialogue_text}\n\nProduce the minutes."
     )
 

@@ -736,22 +736,41 @@ class TranscribeStage(BaseStage):
     def _audio_llm_transcript(self, manifest: TrackManifest) -> RawTranscript:
         """Stage 6 with an audio model instead of Whisper.
 
-        The audio model sees the speaker's own turn windows only, and the
-        diarized range is the timestamp it reports: this path has no word
-        times and no confidence score. It exists as an alternative provider,
-        not as a replacement, and ``AI_ASR__PROVIDER=whisper`` is the default.
+        The audio model sees the speaker's own turn windows only, cut on pauses
+        (never fixed 30 s boundaries), and the diarized range is the timestamp
+        it reports: this path has no word times and no confidence score. It
+        exists as an alternative provider, not as a replacement, and
+        ``AI_ASR__PROVIDER=whisper`` is the default.
         """
+        from src.llm.prompts import merge_glossary
+
         cfg = self.ctx.settings.asr
         diarization = self.ctx.load_artifact("diarization.json", DiarizationResult)
         language = cfg.audio_llm_language or cfg.language
+        glossary = merge_glossary(cfg.domain_glossary)
         transcriber = AudioLLMTranscriber(
             cfg.audio_llm_base_url,
             cfg.audio_llm_model,
             language=language,
             mode=cfg.audio_llm_mode,
             prompt=cfg.audio_llm_prompt or None,
+            glossary=glossary,
+            temperature=cfg.audio_llm_temperature,
+            reasoning_effort=cfg.audio_llm_reasoning_effort,
             timeout_s=cfg.audio_llm_timeout_s,
         )
+        # Fail fast with the real reason (server down / still loading) before
+        # spending minutes of CPU on the first clip.
+        try:
+            transcriber.health_check()
+        except AudioLLMError as exc:
+            self.log.error(
+                "asr.audio_llm_unavailable",
+                base_url=cfg.audio_llm_base_url,
+                model=cfg.audio_llm_model,
+                error=str(exc),
+            )
+            raise StageError(f"audio model server check failed: {exc}") from exc
         tracks: list[SpeakerTranscript] = []
         clips = 0
         for track in manifest.tracks:
@@ -787,8 +806,19 @@ class TranscribeStage(BaseStage):
                     max_clip_s=cfg.audio_llm_max_clip_s,
                     min_range_s=cfg.min_range_s,
                     work_dir=self.ctx.path("_llm_clips"),
+                    target_min_s=cfg.audio_llm_chunk_target_min_s,
+                    target_max_s=cfg.audio_llm_chunk_target_max_s,
+                    soft_max_s=cfg.audio_llm_chunk_soft_max_s,
+                    hard_max_s=cfg.audio_llm_chunk_hard_max_s,
+                    edge_pad_s=cfg.audio_llm_chunk_edge_pad_s,
                 )
             except AudioLLMError as exc:
+                self.log.error(
+                    "asr.audio_llm_failed",
+                    base_url=cfg.audio_llm_base_url,
+                    model=cfg.audio_llm_model,
+                    error=str(exc),
+                )
                 raise StageError(
                     f"audio model {cfg.audio_llm_model} failed: {exc}"
                 ) from exc
@@ -819,6 +849,7 @@ class TranscribeStage(BaseStage):
             clips=float(clips),
             audio_s=round(transcriber.stats["audio_s"], 1),
             audio_llm=1.0,
+            glossary_terms=float(len(glossary)),
         )
         if transcriber.stats["wall_s"] > 0:
             self.metrics["audio_llm_real_time_factor"] = round(

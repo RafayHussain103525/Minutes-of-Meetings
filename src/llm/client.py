@@ -128,11 +128,19 @@ class LLMClient:
         seconds = self.stats["generation_s"]
         return round(self.stats["tokens"] / seconds, 2) if seconds > 0 else 0.0
 
+    def _url(self, suffix: str) -> str:
+        """Absolute URL under ``base_url`` without losing a ``/v1`` prefix."""
+        return f"{self.base_url.rstrip('/')}/{suffix.lstrip('/')}"
+
     def probe(self) -> dict[str, Any]:
         """Report precisely whether the server is up and the model is pulled."""
         requested = self.settings.model
+        if self.settings.provider == "ollama":
+            url = self._url("/api/tags")
+        else:
+            url = self._url("/models")
         try:
-            response = self._client.get("/api/tags", timeout=10.0)
+            response = self._client.get(url, timeout=10.0)
         except httpx.TransportError as exc:
             return {
                 "status": "server_unreachable",
@@ -148,10 +156,27 @@ class LLMClient:
                 "error": response.text[:200],
             }
         try:
-            available = [str(item.get("name")) for item in response.json().get("models", [])]
+            body = response.json()
+            if self.settings.provider == "ollama":
+                items = body.get("models", [])
+            else:
+                # OpenAI-compatible servers list models under "data".
+                items = body.get("data", body.get("models", []))
         except (ValueError, AttributeError):
-            return {"status": "server_error", "requested": requested, "error": "non-JSON /api/tags"}
-        found = requested in available or f"{requested}:latest" in available
+            return {"status": "server_error", "requested": requested, "error": f"non-JSON {url}"}
+        if self.settings.provider == "ollama":
+            available = [str(item.get("name")) for item in items]
+            found = requested in available or f"{requested}:latest" in available
+        else:
+            # llama-server lists one entry, e.g. "Qwen3-Omni-30B-A3B-Instruct-Q4_K_M".
+            available = [
+                str(item.get("id") or item.get("name") or "")
+                for item in items
+                if isinstance(item, dict)
+            ]
+            found = any(
+                name == requested or name.endswith(f"/{requested}") for name in available
+            )
         return {
             "status": "ok" if found else "model_missing",
             "requested": requested,
@@ -164,7 +189,7 @@ class LLMClient:
             return False
         try:
             self._client.post(
-                "/api/generate",
+                self._url("/api/generate"),
                 json={"model": self.settings.model, "keep_alive": 0},
                 timeout=60.0,
             )
@@ -232,6 +257,20 @@ class LLMClient:
             self.stats["tokens"] += float(tokens)
         if isinstance(duration_ns, (int, float)) and duration_ns:
             self.stats["generation_s"] += float(duration_ns) / 1e9
+            return
+        # OpenAI-compatible servers (llama-server): usage + timings.
+        timings = data.get("timings")
+        if isinstance(timings, dict):
+            predicted = timings.get("predicted_n")
+            ms = timings.get("predicted_ms")
+            if isinstance(predicted, (int, float)):
+                self.stats["tokens"] += float(predicted)
+            if isinstance(ms, (int, float)) and ms:
+                self.stats["generation_s"] += float(ms) / 1000.0
+                return
+        usage = data.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), (int, float)):
+            self.stats["tokens"] += float(usage["completion_tokens"])
 
     # -- transport ----------------------------------------------------------
     def _payload(
@@ -277,14 +316,14 @@ class LLMClient:
         }
         mode = self.settings.structured_output_mode
         if mode == "json_schema":
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema.__name__,
-                    "schema": schema_json,
-                    "strict": True,
-                },
+            json_schema: dict[str, Any] = {
+                "name": schema.__name__,
+                "schema": schema_json,
             }
+            # vLLM accepts strict; llama-server's converter does not need it.
+            if self.settings.provider != "openai_compatible":
+                json_schema["strict"] = True
+            payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
         elif mode == "json_object":
             payload["response_format"] = {"type": "json_object"}
         else:  # vLLM's legacy guided decoding extension
@@ -293,11 +332,12 @@ class LLMClient:
 
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         path = "/api/chat" if self.settings.provider == "ollama" else "/chat/completions"
+        url = self._url(path)
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key is not None:
             headers["Authorization"] = f"Bearer {self.settings.api_key.get_secret_value()}"
         try:
-            response = self._client.post(path, json=payload, headers=headers)
+            response = self._client.post(url, json=payload, headers=headers)
         except httpx.TransportError as exc:
             raise LLMUnavailableError(
                 f"cannot reach local LLM at {self.settings.base_url}: {exc}"

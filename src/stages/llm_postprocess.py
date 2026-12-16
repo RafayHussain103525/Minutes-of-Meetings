@@ -25,6 +25,7 @@ from src.llm.prompts import (
     build_digest_prompt,
     build_minutes_prompt,
     build_romanisation_prompt,
+    merge_glossary,
 )
 from src.schemas.common import StageName
 from src.schemas.llm import DialogueDigest, RomanisedBlock
@@ -99,18 +100,29 @@ def merge_timeline(raw: RawTranscript) -> tuple[list[DialogueTurn], int]:
     return turns, simultaneous
 
 
+def estimate_tokens(text: str) -> int:
+    """Rough token count for a prompt (~4 characters per token)."""
+    return max(1, len(text) // 4) if text else 0
+
+
 def chunk_turns(
-    turns: Sequence[DialogueTurn], max_chars: int
+    turns: Sequence[DialogueTurn], max_chars: int, max_turns: int = 0
 ) -> list[list[DialogueTurn]]:
-    """Greedy chunking on character budget; keeps turn order intact."""
-    if max_chars <= 0:
+    """Greedy chunking on character and turn budgets; keeps turn order intact.
+
+    ``max_turns`` caps one pass-1 call at a fixed number of turns so a 2-hour
+    meeting (~1,000 turns) never asks for a JSON answer that truncates.
+    """
+    if max_chars <= 0 and max_turns <= 0:
         return [list(turns)]
     chunks: list[list[DialogueTurn]] = []
     current: list[DialogueTurn] = []
     size = 0
     for turn in turns:
         cost = len(turn.text_native) + len(turn.turn_id) + 40
-        if current and size + cost > max_chars:
+        over_chars = max_chars > 0 and current and size + cost > max_chars
+        over_turns = max_turns > 0 and len(current) >= max_turns
+        if over_chars or over_turns:
             chunks.append(current)
             current = []
             size = 0
@@ -178,13 +190,16 @@ class LLMPostprocessStage(BaseStage):
         if note:
             self.warn(note)
 
+        cfg = settings.llm
+        glossary = merge_glossary(raw.hotwords, settings.asr.domain_glossary)
+        self.metrics["glossary_terms"] = float(len(glossary))
         try:
             with self._client() as client:
                 # Say exactly why the model cannot answer before spending two
                 # long passes: server down, or model name that was never pulled.
                 self._require_model(client)
-                romanised = self._romanise(client, turns, raw.hotwords)
-                mom = self._minutes(client, romanised, raw)
+                romanised = self._romanise(client, turns, glossary)
+                mom = self._minutes(client, romanised, raw, glossary)
                 self._record_generation(client)
                 # Free the model (keep_alive 0): it must not hold host RAM while
                 # the next job's ASR runs.
@@ -192,7 +207,15 @@ class LLMPostprocessStage(BaseStage):
                 if unload is not None and unload():
                     self.metrics["llm_unloaded"] = 1.0
         except (LLMUnavailableError, LLMError) as exc:
-            if not settings.llm.skip_on_unavailable:
+            self.log.error(
+                "llm.postprocess_failed",
+                backend=cfg.backend,
+                provider=cfg.provider,
+                base_url=cfg.base_url,
+                model=cfg.model,
+                error=str(exc),
+            )
+            if not cfg.skip_on_unavailable:
                 raise StageError(f"LLM post-processing failed: {exc}") from exc
             self.warn(
                 f"local LLM unavailable ({exc}); transcript romanised by the built-in "
@@ -293,6 +316,24 @@ class LLMPostprocessStage(BaseStage):
         )
 
     # -- pass 1 -------------------------------------------------------------
+    def _romanisation_system(self, glossary: Sequence[str]) -> str:
+        glossary_block = (
+            "\nExpected domain terms (use only if actually spoken): "
+            + ", ".join(glossary[:200])
+            if glossary
+            else ""
+        )
+        return ROMANISATION_SYSTEM.format(glossary_block=glossary_block)
+
+    def _minutes_system(self, glossary: Sequence[str]) -> str:
+        glossary_block = (
+            "\nDomain terms (spell exactly as written when they appear): "
+            + ", ".join(glossary[:200])
+            if glossary
+            else ""
+        )
+        return MINUTES_SYSTEM.format(glossary_block=glossary_block)
+
     def _romanise(
         self,
         client: LLMClient,
@@ -301,12 +342,16 @@ class LLMPostprocessStage(BaseStage):
     ) -> list[DialogueTurn]:
         cfg = self.ctx.settings.llm
         romanised: dict[str, str] = {}
-        chunks = chunk_turns(turns, cfg.max_chars_per_chunk)
+        chunks = chunk_turns(
+            turns,
+            cfg.max_chars_per_chunk,
+            max_turns=cfg.romanisation_turns_per_batch,
+        )
         for index, chunk in enumerate(chunks, start=1):
             # Pass 1 must not think: Qwen3's reasoning trace turns a strict
             # JSON answer into minutes of tokens at CPU speed.
             block = client.chat_json(
-                ROMANISATION_SYSTEM,
+                self._romanisation_system(glossary),
                 build_romanisation_prompt(chunk, glossary),
                 RomanisedBlock,
                 think=False,
@@ -343,6 +388,7 @@ class LLMPostprocessStage(BaseStage):
         client: LLMClient,
         turns: Sequence[DialogueTurn],
         raw: RawTranscript,
+        glossary: Sequence[str] = (),
     ) -> MinutesOfMeeting:
         cfg = self.ctx.settings.llm
         text = format_dialogue(turns)
@@ -361,15 +407,23 @@ class LLMPostprocessStage(BaseStage):
             f"asr={raw.asr_model}, asr_language={raw.language or 'unknown'}, "
             f"low_confidence_turns={flagged}/{len(turns)}"
         )
-        if len(text) <= cfg.max_chars_per_chunk * 3:
+        prompt_tokens = estimate_tokens(text)
+        self.metrics["minutes_input_tokens_est"] = float(prompt_tokens)
+        if cfg.minutes_single_pass_max_tokens > 0:
+            single_pass = prompt_tokens <= cfg.minutes_single_pass_max_tokens
+        else:
+            single_pass = len(text) <= cfg.max_chars_per_chunk * 3
+        if single_pass:
+            self.metrics["minutes_single_pass"] = 1.0
             mom = client.chat_json(
-                MINUTES_SYSTEM,
-                build_minutes_prompt(text, metadata, instruction),
+                self._minutes_system(glossary),
+                build_minutes_prompt(text, metadata, instruction, glossary),
                 MinutesOfMeeting,
                 think=cfg.minutes_think,
             )
             return _with_language_note(mom, profile)
 
+        self.metrics["minutes_single_pass"] = 0.0
         digests = self._digest(client, turns)
         condensed = "\n\n".join(
             f"Chunk {index}: {digest.summary}\n"
@@ -381,11 +435,12 @@ class LLMPostprocessStage(BaseStage):
         )
         self.metrics["digest_chunks"] = float(len(digests))
         mom = client.chat_json(
-            MINUTES_SYSTEM,
+            self._minutes_system(glossary),
             build_minutes_prompt(
                 condensed,
                 f"{metadata}\n(source: digests of a long meeting, in order)",
                 instruction,
+                glossary,
             ),
             MinutesOfMeeting,
             think=cfg.minutes_think,
@@ -490,7 +545,12 @@ def regenerate_minutes(
     stage = LLMPostprocessStage(_JobDirContext(settings, job_dir))
     with stage._client() as client:
         stage._require_model(client)
-        mom = stage._minutes(client, turns, raw)
+        mom = stage._minutes(
+            client,
+            turns,
+            raw,
+            merge_glossary(raw.hotwords, settings.asr.domain_glossary),
+        )
         stage._record_generation(client)
         client.unload()
     mom = _with_participants(mom, turns)

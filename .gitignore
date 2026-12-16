@@ -9,6 +9,8 @@ htmlcov/
 .coverage
 
 data/
+data-omni-test/
+logs/
 models/
 *.wav
 *.mp3
