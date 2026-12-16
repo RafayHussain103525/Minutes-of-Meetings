@@ -1,0 +1,46 @@
+# CUDA runtime + Python 3.11 + FFmpeg for the on-premise pipeline.
+# Build:  docker build -f Dockerfile.gpu -t audio-intelligence:0.1.0 .
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HOME=/models/huggingface \
+    TORCH_HOME=/models/torch \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.11 python3.11-venv python3.11-dev python3-pip \
+        ffmpeg libsndfile1 git curl ca-certificates build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
+    && python -m ensurepip --upgrade \
+    && python -m pip install --upgrade "pip==24.3.1" "setuptools<81" wheel
+
+WORKDIR /app
+
+# Torch first, from the CUDA 12.4 wheel index, so the CPU build never sneaks in.
+RUN python -m pip install --index-url https://download.pytorch.org/whl/cu124 \
+        torch==2.8.0 torchaudio==2.8.0
+
+COPY pyproject.toml README.md ./
+COPY config ./config
+COPY src ./src
+RUN python -m pip install --no-cache-dir .
+
+# Model weights are mounted at /models on purpose: the image stays reproducible
+# and the (air-gapped) host owns the weights. See README for the download step.
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /data /models \
+    && chown -R appuser:appuser /app /data /models
+USER appuser
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || exit 1
+
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

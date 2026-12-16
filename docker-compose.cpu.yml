@@ -1,0 +1,196 @@
+# CPU-only stack for a 12-core / 32 GB host.
+# Artifacts live in ./data (the work dir is the source of truth); the S3 mirror
+# is optional and its public images are no longer served by Docker Hub/Quay.
+#   docker compose -f docker-compose.cpu.yml up -d --build
+#
+# Weights come from D:/models on the host, mounted read-only at /app/models.
+# The ONNX artifacts are written once by scripts/export_models_onnx.py into
+# /app/models/onnx; run that export with a writable mount (`docker run -v
+# D:/models:/app/models ...`) or on the host, then start this file.
+#
+# One model at a time: the worker runs one task per child (--concurrency=1,
+# --max-tasks-per-child=1) and src/pipeline/vram.py releases every session
+# before the next stage starts, so Stage 7's Qwen3-32B starts with >= 24 GB free.
+name: audio-intelligence-cpu
+
+x-common: &common
+  image: audio-intelligence:cpu
+  build:
+    context: .
+    dockerfile: Dockerfile.cpu
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    AI_ENVIRONMENT: dev
+    AI_DEVICE: cpu
+    AI_DATA_DIR: /data
+    AI_MODEL_CACHE_DIR: /app/models
+    AI_MODELS_ROOT: /app/models
+    AI_ONNX_DIR: /app/models/onnx
+    # 12 cores, one model. The same value reaches ONNX sessions, torch and BLAS.
+    AI_CPU_THREADS: "12"
+    OMP_NUM_THREADS: "12"
+    MKL_NUM_THREADS: "12"
+    OPENBLAS_NUM_THREADS: "12"
+    # Weights are already downloaded: no hub call at runtime.
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    # --- Stage 6: CTranslate2 INT8 primary, Urdu model, English rescue ----
+    # provider=whisper (default) keeps the measured Urdu path. provider=
+    # audio_llm sends each diarized turn to a local audio model through
+    # Ollama's /v1/audio/transcriptions route: no word times, no confidence.
+    AI_ASR__PROVIDER: ${ASR_PROVIDER:-whisper}
+    AI_ASR__AUDIO_LLM_BASE_URL: ${ASR_AUDIO_LLM_BASE_URL:-http://host.docker.internal:11434}
+    AI_ASR__AUDIO_LLM_MODEL: ${ASR_AUDIO_LLM_MODEL:-gemma4:e4b}
+    AI_ASR__AUDIO_LLM_LANGUAGE: ${ASR_AUDIO_LLM_LANGUAGE:-ur}
+    # chat: clip as input_audio with a Roman-Urdu prompt (measured readable).
+    # transcriptions: the OpenAI-style route, native Urdu script back.
+    AI_ASR__AUDIO_LLM_MODE: ${ASR_AUDIO_LLM_MODE:-chat}
+    AI_ASR__AUDIO_LLM_TIMEOUT_S: "600"
+    # Gemma 4 audio input is capped at 30 s per clip.
+    AI_ASR__AUDIO_LLM_MAX_CLIP_S: "30"
+    AI_ASR__RUNTIME: ${AI_ASR_RUNTIME:-ct2}
+    AI_ASR__COMPUTE_TYPE: int8
+    AI_ASR__DEVICE: cpu
+    AI_ASR__CPU_THREADS: "12"
+    AI_ASR__NUM_WORKERS: "1"
+    AI_ASR__LOCAL_FILES_ONLY: "true"
+    # CTranslate2 INT8 conversion of the Urdu large-v3 fine-tune. The HF
+    # safetensors checkpoint cannot be loaded by CTranslate2, so the primary
+    # path points at the converted folder (model.bin + tokenizer.json).
+    AI_ASR__MODEL_DIR: /app/models/onnx/faster-whisper-large-v3-urdu-int8
+    AI_ASR__RESCUE_MODEL_DIR: /app/models/asr/faster-whisper-large-v3
+    # Language is detected per speech block, inside the product's scope only.
+    # "hi" is needed: this clip is mostly Punjabi/Hindi speech, and Whisper has
+    # no useful in-scope answer without it (Gurmukhi from "pa" is out of scope).
+    AI_ASR__LANGUAGE_CANDIDATES: '["ur", "hi", "en"]'
+    # Auto-detect: the multi-window CTranslate2 language head votes over the
+    # speaker's own speech and the winner is restricted to LANGUAGE_CANDIDATES.
+    # A pin decodes every meeting in one language, which is wrong for a
+    # code-switching Urdu/Hinglish product: the "pa" pin wrote pseudo-Gurmukhi,
+    # and the "hi" pin wrote Devanagari even for Urdu-only audio. Empty = detect.
+    AI_ASR__LANGUAGE: ""
+    # The hotword list was decoded as speech when it went in as initial_prompt.
+    AI_ASR__INITIAL_PROMPT_MAX_CHARS: "0"
+    # Decode each speaker track on its own timeline. The old default spliced the
+    # speaker's turns into one condensed signal and mapped the times back, and on
+    # the measured clip that mapping collapsed 12 words into 0.06 s (job
+    # eff8b977f195442da940b8ca7a3ff3a2). VAD already removes the silence that
+    # condensing was meant to avoid.
+    AI_ASR__USE_TURN_RANGES: "false"
+    # --- Stage 2: MossFormer2_SE_48K (not Demucs, not DeepFilterNet3) -----
+    AI_DENOISE__BACKEND: mossformer2_onnx
+    AI_DENOISE__ENABLE_DEMUCS: "false"
+    AI_DENOISE__DEEPFILTER_ENABLED: "false"
+    AI_DENOISE__MOSSFORMER_SAMPLE_RATE: "48000"
+    # --- Stage 3: pyannote community-1 + WeSpeaker ONNX voiceprints -------
+    AI_DIARIZATION__BACKEND: pyannote_community1
+    AI_DIARIZATION__COMMUNITY_MODEL_DIR: /app/models/diarize/pyannote-community-1
+    AI_DIARIZATION__TORCH_THREADS: "12"
+    AI_DIARIZATION__EMBEDDING_BACKEND: wespeaker_onnx
+    # --- Stage 4: TIGER-speech on overlap crops only ----------------------
+    AI_SEPARATION__BACKEND: tiger
+    # --- Stage 7: the one model pulled on this host, 900 s per generation --
+    # qwen2.5-coder:14b (Q4_K_M, 9 GB) is what Ollama actually has. The old
+    # default qwen3:32b was never pulled, so every job asked for a model that
+    # answers 404 ("model not found") and minutes could never be generated.
+    # 32B is also not realistic in 15.5 GB of Docker memory.
+    AI_LLM__BACKEND: ${AI_LLM_BACKEND:-ollama}
+    AI_LLM__PROVIDER: ollama
+    AI_LLM__BASE_URL: ${AI_LLM_BASE_URL:-http://host.docker.internal:11434}
+    AI_LLM__MODEL: ${OLLAMA_MODEL:-qwen2.5:32b}
+    AI_LLM__NUM_THREAD: "12"
+    AI_LLM__NUM_CTX: "8192"
+    # Measured 1.62 tok/s on this CPU (105 tokens in 65 s with a job running).
+    # 2048-token cap and a 1800 s budget: 2048 / 1.62 = 1264 s, so any answer
+    # that fits the cap finishes. The old 4096 @ 900 s could never complete.
+    AI_LLM__MAX_TOKENS: "2048"
+    AI_LLM__MAX_CHARS_PER_CHUNK: "2000"
+    AI_LLM__TIMEOUT_SECONDS: "1800"
+    AI_LLM__REQUEST_TIMEOUT_S: "1800"
+    AI_LLM__SKIP_ON_UNAVAILABLE: "true"
+    AI_LLM__MAX_RETRIES: "2"
+    AI_DATABASE__URL: postgresql+psycopg://ai:ai@postgres:5432/audio_intel
+    AI_CELERY__BROKER_URL: redis://redis:6379/0
+    AI_CELERY__RESULT_BACKEND: redis://redis:6379/1
+    # Set AI_STORAGE__BACKEND=s3 plus endpoint/credentials to mirror artifacts.
+    AI_STORAGE__BACKEND: ${AI_STORAGE_BACKEND:-local}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - ./data:/data
+    # Read-only at inference. Export with a writable mount first.
+    - ${AI_MODELS_HOST:-D:/models}:/app/models:ro
+    - ./config:/app/config:ro
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *common
+    command: ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    <<: *common
+    # One task per process: the lease in src/pipeline/vram.py can only promise
+    # "one model in RAM" if there is also only one job.
+    command:
+      - celery
+      - -A
+      - src.workers.celery_app.celery_app
+      - worker
+      - --loglevel=INFO
+      - --queues=gpu
+      - --concurrency=1
+      - --max-tasks-per-child=1
+    # All 12 cores, but never more than 30 GB: the host keeps 2 GB for Docker
+    # and the OS, and Ollama runs outside this limit on the host.
+    cpus: "12"
+    mem_limit: 30g
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A src.workers.celery_app.celery_app inspect ping --timeout 5 >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai}
+      POSTGRES_DB: ${POSTGRES_DB:-audio_intel}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ai} -d ${POSTGRES_DB:-audio_intel}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  redis-data:
+  pgdata:

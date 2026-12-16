@@ -1,0 +1,82 @@
+# CPU image: same pipeline, no CUDA, no Debian apt dependency chain.
+#
+# Debian's ffmpeg package pulls ~250 packages (~800 MB) and was the slowest part
+# of the build on a thin mirror, so ffmpeg/ffprobe are copied as static binaries
+# from a 30 MB image instead. Everything else resolves from wheels, which is why
+# this image needs neither a compiler nor git.
+FROM mwader/static-ffmpeg:7.0.2 AS ffmpeg
+
+FROM python:3.11-slim-bookworm
+
+ARG DEBIAN_FRONTEND=noninteractive
+# 12 cores, one model at a time: every BLAS/OpenMP pool is pinned to the same
+# 12 threads as the ONNX sessions (AI_CPU_THREADS). An unset pool would spawn
+# one thread per core per operator and oversubscribe the box.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HOME=/models/huggingface \
+    TORCH_HOME=/models/torch \
+    AI_CPU_THREADS=12 \
+    OMP_NUM_THREADS=12 \
+    MKL_NUM_THREADS=12 \
+    OPENBLAS_NUM_THREADS=12 \
+    TOKENIZERS_PARALLELISM=false
+
+COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
+RUN chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe \
+    && ffmpeg -hide_banner -version | head -1 \
+    && ffprobe -hide_banner -version | head -1
+
+# pyannote.audio 4 decodes audio through torchcodec, which links the FFmpeg
+# *shared* libraries (the static binaries above are not enough). These are the
+# runtime libraries only: about 40 MB, not the 800 MB full ffmpeg package.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libavcodec59 libavformat59 libavutil57 libswresample4 libswscale6 \
+        libavfilter8 libavdevice59 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+RUN python -m pip install --upgrade "pip==24.3.1" "setuptools<81" wheel
+
+# CPU wheels: ~1 GB instead of ~4 GB of CUDA libraries, and no driver needed.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    PIP_NO_CACHE_DIR=0 python -m pip install --retries 10 --timeout 120 \
+        --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.8.0 torchaudio==2.8.0
+
+COPY pyproject.toml README.md ./
+COPY config ./config
+COPY src ./src
+COPY bench ./bench
+COPY eval ./eval
+# The cache mount keeps wheel downloads across rebuilds; the CPU wheels are ~1 GB.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    PIP_NO_CACHE_DIR=0 python -m pip install --retries 10 --timeout 120 .
+
+# The export CLI is a runtime tool (models are mounted read-only at /app/models,
+# but /app/models/onnx is written once during the export step).
+COPY scripts ./scripts
+
+# Source is copied a second time, *after* the dependency install (the app runs
+# with WORKDIR /app, so /app/src wins over the copy pip put in site-packages).
+# Without this late layer an edit to src/ invalidated the ~1 GB pip layer above
+# and made every rebuild a 20-minute resolution of torch/ctranslate2, so fixes
+# were applied with `docker cp` instead -- and the next `--force-recreate`
+# silently reverted them to whatever the old image held. Now a source change
+# rebuilds only this layer.
+COPY src ./src
+
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /data /models \
+    && chown -R appuser:appuser /app /data /models
+USER appuser
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,0 +1,109 @@
+# Company vocabulary for faster-whisper (Stage 6).
+#
+# One term per line. Lines starting with '#' and blank lines are ignored.
+# The file is loaded verbatim into `initial_prompt`, so keep the *most
+# frequently mis-heard* terms — not everything you know. The prompt is capped
+# at AI_ASR__INITIAL_PROMPT_MAX_CHARS (800), so the highest-value terms go
+# first and anything past the budget is silently dropped.
+#
+# Mixed Hindi/Latin is intentional: Devanagari terms keep Whisper decoding
+# Hindi instead of drifting to English, while English business terms stay
+# Latin. Romanisation + repair happens later, in the LLM stage.
+
+# --- Hindi core (native script, first so it survives the prompt budget) ---
+दफ्तर
+मीटिंग
+रकम
+बिल
+हिसाब
+खाता
+ट्रांसपोर्ट
+डिलीवरी
+रिपोर्ट
+फ़ाइल
+मसला
+वक़्त
+तारीख़
+लाख
+करोड़
+हज़ार
+रुपये
+फ़ीसदी
+
+# --- commercial / costing ------------------------------------------------
+costing
+quoted amount
+quotation
+quote
+rate
+unit rate
+invoice
+bill
+ledger
+purchase order
+advance payment
+balance payment
+outstanding
+margin
+markup
+million
+billion
+lakh
+crore
+thousand
+rupees
+percent
+discount
+rebate
+tax
+
+# --- operations / logistics ----------------------------------------------
+shipment
+consignment
+container
+carton
+warehouse
+inventory
+stock
+dispatch
+delivery
+lead time
+supplier
+vendor
+procurement
+production
+capacity
+
+# --- project / management ------------------------------------------------
+timeline
+milestone
+deliverable
+scope
+deadline
+follow up
+action item
+minutes of meeting
+agenda
+approval
+compliance
+audit
+
+# --- on-screen / desk terms heard in screen-share talk -------------------
+Custom
+copy paste
+Ctrl
+Enter
+
+# --- people / places commonly mentioned ----------------------------------
+Sheru
+Rafay
+Hamza
+Bilal
+Usman
+Ahmed
+Khan
+Malik
+Lahore
+Karachi
+Islamabad
+Faisalabad

@@ -1,0 +1,512 @@
+"""Stage 7 - timeline merge, Roman Urdu romanisation and Minutes of Meeting.
+
+Two strict-schema LLM passes against the local model server:
+
+1. contextual repair + transliteration into Roman Urdu/Punjabi, preserving
+   English business terms and every number;
+2. Minutes of Meeting (summary, decisions, actions, figures).
+
+The merge itself is deterministic Python: the LLM never decides who spoke
+when. Long meetings are map-reduced (digest per chunk, then minutes) instead of
+silently truncating the transcript.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+
+from config.settings import Settings
+from src.llm.client import LLMClient, LLMError, LLMUnavailableError
+from src.llm.prompts import (
+    DIGEST_SYSTEM,
+    MINUTES_SYSTEM,
+    ROMANISATION_SYSTEM,
+    build_digest_prompt,
+    build_minutes_prompt,
+    build_romanisation_prompt,
+)
+from src.schemas.common import StageName
+from src.schemas.llm import DialogueDigest, RomanisedBlock
+from src.schemas.mom import MinutesOfMeeting
+from src.schemas.transcript import DialogueTurn, MergedDialogue, RawTranscript
+from src.stages.base import BaseStage, StageError
+from src.utils.language import (
+    LanguageProfile,
+    language_instruction,
+    language_note,
+    resolve_language,
+)
+from src.utils.romanise import to_roman
+
+_MAX_SIMULTANEOUS_GAP_S = 0.05
+# Above this share of flagged turns the minutes are built mostly from output the
+# ASR itself did not trust (the test clip's music bed did exactly that). The
+# artifact then says so at the top instead of reading like a clean summary.
+_MOSTLY_LOW_CONFIDENCE_SHARE = 0.5
+
+
+def confidence_note(flagged: int, total: int) -> str:
+    """One-line warning for the top of the summary, or an empty string."""
+    if total <= 0 or flagged / total < _MOSTLY_LOW_CONFIDENCE_SHARE:
+        return ""
+    return (
+        f"Warning: {flagged} of {total} transcript turns were flagged as unreliable "
+        "ASR output. The minutes below are unverified."
+    )
+
+
+def _clock(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def merge_timeline(raw: RawTranscript) -> tuple[list[DialogueTurn], int]:
+    """Flatten per-speaker tracks into one chronological, flagged dialogue."""
+    turns: list[DialogueTurn] = [
+        DialogueTurn(
+            turn_id="T0000",
+            start=segment.start,
+            end=segment.end,
+            speaker_id=track.speaker_id,
+            text_native=segment.text,
+            avg_logprob=segment.avg_logprob,
+            low_confidence=segment.low_confidence,
+        )
+        for track in raw.tracks
+        for segment in track.segments
+    ]
+    turns.sort(key=lambda turn: (turn.start, turn.end, turn.speaker_id))
+    turns = [
+        turn.model_copy(update={"turn_id": f"T{index:04d}"})
+        for index, turn in enumerate(turns, start=1)
+    ]
+
+    for index, turn in enumerate(turns):
+        cursor = index + 1
+        flagged = False
+        while cursor < len(turns) and turns[cursor].start < turn.end - _MAX_SIMULTANEOUS_GAP_S:
+            other = turns[cursor]
+            if other.start < turn.end and turn.start < other.end:
+                turns[cursor] = other.model_copy(update={"simultaneous": True})
+                flagged = True
+            cursor += 1
+        if flagged:
+            turns[index] = turn.model_copy(update={"simultaneous": True})
+    simultaneous = sum(1 for turn in turns if turn.simultaneous)
+    return turns, simultaneous
+
+
+def chunk_turns(
+    turns: Sequence[DialogueTurn], max_chars: int
+) -> list[list[DialogueTurn]]:
+    """Greedy chunking on character budget; keeps turn order intact."""
+    if max_chars <= 0:
+        return [list(turns)]
+    chunks: list[list[DialogueTurn]] = []
+    current: list[DialogueTurn] = []
+    size = 0
+    for turn in turns:
+        cost = len(turn.text_native) + len(turn.turn_id) + 40
+        if current and size + cost > max_chars:
+            chunks.append(current)
+            current = []
+            size = 0
+        current.append(turn)
+        size += cost
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def romanise_turns(turns: Sequence[DialogueTurn]) -> list[DialogueTurn]:
+    """Fill text_roman with the deterministic transliterator (no model needed).
+
+    Latin-script turns pass through unchanged, so English business terms and an
+    already-romanised decode are not damaged. The LLM pass may overwrite this
+    text later; this baseline is what the transcript shows when it cannot.
+    """
+    return [
+        turn.model_copy(
+            update={"text_roman": to_roman(turn.text_native), "text_roman_source": "rule"}
+        )
+        for turn in turns
+    ]
+
+
+def format_dialogue(turns: Sequence[DialogueTurn]) -> str:
+    lines = []
+    for turn in turns:
+        text = turn.text_roman or turn.text_native
+        marker = " [overlap]" if turn.simultaneous else ""
+        lines.append(f"{_clock(turn.start)} {turn.speaker_id}:{marker} {text}")
+    return "\n".join(lines)
+
+
+class LLMPostprocessStage(BaseStage):
+    name = StageName.LLM_POSTPROCESS
+    artifact_name = "mom.json"
+    # The model lives in the vLLM/Ollama server; this process only speaks HTTP.
+    requires_gpu = False
+
+    def execute(self) -> MinutesOfMeeting:
+        settings = self.ctx.settings
+        raw = self.ctx.load_artifact("raw_transcript.json", RawTranscript)
+        turns, simultaneous = merge_timeline(raw)
+        if not turns:
+            raise StageError("no transcript turns to post-process")
+        # Baseline romanisation happens before any network call, so the
+        # transcript is readable even when no model server exists.
+        turns = romanise_turns(turns)
+
+        # Persist the native-script dialogue first: an LLM failure then still
+        # leaves a usable, contract-valid transcript behind.
+        self.ctx.save_artifact("dialogue.json", self._dialogue(raw, turns))
+        low_confidence = sum(1 for turn in turns if turn.low_confidence)
+        self.metrics.update(
+            turns=float(len(turns)),
+            simultaneous_turns=float(simultaneous),
+            low_confidence_turns=float(low_confidence),
+            low_confidence_share=round(low_confidence / len(turns), 3),
+            rule_romanised_turns=float(sum(1 for turn in turns if turn.text_roman)),
+        )
+        note = confidence_note(low_confidence, len(turns))
+        # If ASR flagged most of the transcript, the LLM is writing minutes from
+        # noise. Say so on the artifact instead of letting the summary read as fact.
+        if note:
+            self.warn(note)
+
+        try:
+            with self._client() as client:
+                # Say exactly why the model cannot answer before spending two
+                # long passes: server down, or model name that was never pulled.
+                self._require_model(client)
+                romanised = self._romanise(client, turns, raw.hotwords)
+                mom = self._minutes(client, romanised, raw)
+                self._record_generation(client)
+                # Free the model (keep_alive 0): it must not hold host RAM while
+                # the next job's ASR runs.
+                unload = getattr(client, "unload", None)
+                if unload is not None and unload():
+                    self.metrics["llm_unloaded"] = 1.0
+        except (LLMUnavailableError, LLMError) as exc:
+            if not settings.llm.skip_on_unavailable:
+                raise StageError(f"LLM post-processing failed: {exc}") from exc
+            self.warn(
+                f"local LLM unavailable ({exc}); transcript romanised by the built-in "
+                "rule-based transliterator, no minutes generated"
+            )
+            self.metrics["romanisation_source"] = 0.0
+            self.metrics["llm_used"] = 0.0
+            return self._fallback_mom(raw, turns, note)
+
+        self.metrics["romanisation_source"] = 1.0
+        self.metrics["llm_used"] = 1.0
+        mom = _with_participants(mom, romanised)
+        self.ctx.save_artifact("dialogue.json", self._dialogue(raw, romanised))
+        if note:
+            mom = mom.model_copy(
+                update={
+                    "executive_summary": f"{note} {mom.executive_summary}".strip(),
+                    "language_notes": " ".join(
+                        part
+                        for part in (note, mom.language_notes)
+                        if part
+                    ),
+                }
+            )
+        backend = "ort_genai" if settings.llm.backend == "ort_genai" else settings.llm.provider
+        model = (
+            settings.llm.genai_model_dir.name
+            if settings.llm.backend == "ort_genai" and settings.llm.genai_model_dir
+            else settings.llm.model
+        )
+        self.metrics["llm_backend"] = 1.0 if backend == "ort_genai" else 0.0
+        return mom.model_copy(update={"generated_by": f"{backend}:{model}"})
+
+    # -- model availability --------------------------------------------------
+    def _require_model(self, client: LLMClient) -> None:
+        """Probe /api/tags and fail fast with the real reason.
+
+        The old behaviour was to send a chat call and let a 404 "model not
+        found" surface 900 s later as a generic transport error, which is why
+        the minutes were missing with no clear cause.
+        """
+        if not hasattr(client, "probe"):
+            return
+        info = client.probe()
+        status = info.get("status")
+        self.metrics["llm_probe_ok"] = 1.0 if status == "ok" else 0.0
+        if status == "ok":
+            self.log.info("llm.probe", status=status, model=info.get("requested"))
+            return
+        if status == "model_missing":
+            message = (
+                f"model server at {info.get('base_url') or self.ctx.settings.llm.base_url} "
+                f"is running but the model is not pulled: requested "
+                f"{info.get('requested')!r}, available {info.get('available')}"
+            )
+        elif status == "server_unreachable":
+            message = (
+                f"model server is not running at "
+                f"{info.get('base_url') or self.ctx.settings.llm.base_url}: {info.get('error')}"
+            )
+        else:
+            message = f"model server error: {info}"
+        self.log.error("llm.probe_failed", status=status, detail=message)
+        raise LLMUnavailableError(message)
+
+    def _record_generation(self, client: LLMClient) -> None:
+        """Store the measured generation rate so chunk and timeout sizes are
+        chosen from numbers, not from a guess."""
+        rate = getattr(client, "tokens_per_second", 0.0)
+        stats = getattr(client, "stats", {})
+        self.metrics["llm_calls"] = float(stats.get("calls", 0.0))
+        self.metrics["llm_tokens"] = float(stats.get("tokens", 0.0))
+        self.metrics["llm_generation_s"] = round(float(stats.get("generation_s", 0.0)), 2)
+        self.metrics["llm_tokens_per_s"] = float(rate)
+        self.log.info("llm.generation_rate", tokens_per_s=rate, **{
+            "tokens": stats.get("tokens", 0.0), "seconds": stats.get("generation_s", 0.0)
+        })
+
+    # -- client -------------------------------------------------------------
+    def _client(self):
+        """Ollama/OpenAI-compatible HTTP, or the in-process ORT GenAI model."""
+        cfg = self.ctx.settings.llm
+        if cfg.backend == "ort_genai":
+            from src.llm.genai import GenAIClient
+
+            return GenAIClient(cfg)
+        return LLMClient(cfg)
+
+    # -- dialogue -----------------------------------------------------------
+    def _dialogue(self, raw: RawTranscript, turns: Sequence[DialogueTurn]) -> MergedDialogue:
+        return MergedDialogue(
+            audio_path=raw.audio_path,
+            duration_s=raw.duration_s,
+            speakers=sorted({turn.speaker_id for turn in turns}),
+            turns=list(turns),
+            overlap_turns=sum(1 for turn in turns if turn.simultaneous),
+            low_confidence_turns=sum(1 for turn in turns if turn.low_confidence),
+        )
+
+    # -- pass 1 -------------------------------------------------------------
+    def _romanise(
+        self,
+        client: LLMClient,
+        turns: Sequence[DialogueTurn],
+        glossary: Sequence[str],
+    ) -> list[DialogueTurn]:
+        cfg = self.ctx.settings.llm
+        romanised: dict[str, str] = {}
+        chunks = chunk_turns(turns, cfg.max_chars_per_chunk)
+        for index, chunk in enumerate(chunks, start=1):
+            # Pass 1 must not think: Qwen3's reasoning trace turns a strict
+            # JSON answer into minutes of tokens at CPU speed.
+            block = client.chat_json(
+                ROMANISATION_SYSTEM,
+                build_romanisation_prompt(chunk, glossary),
+                RomanisedBlock,
+                think=False,
+            )
+            for item in block.turns:
+                romanised[item.turn_id] = item.text_roman.strip()
+            self.log.info(
+                "llm.romanised",
+                chunk=index,
+                chunks=len(chunks),
+                turns=len(block.turns),
+            )
+        missing = [turn.turn_id for turn in turns if not romanised.get(turn.turn_id)]
+        if missing:
+            self.warn(
+                f"{len(missing)} turn(s) were not romanised by the model; native text preserved"
+            )
+        self.metrics["romanisation_chunks"] = float(len(chunks))
+        return [
+            turn.model_copy(
+                update={
+                    "text_roman": romanised.get(turn.turn_id) or turn.text_roman,
+                    "text_roman_source": "llm"
+                    if romanised.get(turn.turn_id)
+                    else turn.text_roman_source,
+                }
+            )
+            for turn in turns
+        ]
+
+    # -- pass 2 -------------------------------------------------------------
+    def _minutes(
+        self,
+        client: LLMClient,
+        turns: Sequence[DialogueTurn],
+        raw: RawTranscript,
+    ) -> MinutesOfMeeting:
+        cfg = self.ctx.settings.llm
+        text = format_dialogue(turns)
+        flagged = sum(1 for turn in turns if turn.low_confidence)
+        # The speakers' language decides the language of the minutes. The old
+        # prompt said "write in clear English", so an Urdu meeting was answered
+        # in English. Detection reads the native text, which survives romanisation.
+        profile = resolve_language(
+            [turn.text_native for turn in turns], cfg.output_language
+        )
+        self.metrics["minutes_language"] = profile.metric_id
+        self.log.info("llm.minutes_language", code=profile.code, detail=profile.describe())
+        instruction = language_instruction(profile)
+        metadata = (
+            f"duration={raw.duration_s:.0f}s, speakers={len({t.speaker_id for t in turns})}, "
+            f"asr={raw.asr_model}, asr_language={raw.language or 'unknown'}, "
+            f"low_confidence_turns={flagged}/{len(turns)}"
+        )
+        if len(text) <= cfg.max_chars_per_chunk * 3:
+            mom = client.chat_json(
+                MINUTES_SYSTEM,
+                build_minutes_prompt(text, metadata, instruction),
+                MinutesOfMeeting,
+                think=cfg.minutes_think,
+            )
+            return _with_language_note(mom, profile)
+
+        digests = self._digest(client, turns)
+        condensed = "\n\n".join(
+            f"Chunk {index}: {digest.summary}\n"
+            f"Decisions: {digest.decisions}\n"
+            f"Actions: {digest.action_items}\n"
+            f"Figures: {digest.figures}\n"
+            f"Open questions: {digest.open_questions}"
+            for index, digest in enumerate(digests, start=1)
+        )
+        self.metrics["digest_chunks"] = float(len(digests))
+        mom = client.chat_json(
+            MINUTES_SYSTEM,
+            build_minutes_prompt(
+                condensed,
+                f"{metadata}\n(source: digests of a long meeting, in order)",
+                instruction,
+            ),
+            MinutesOfMeeting,
+            think=cfg.minutes_think,
+        )
+        return _with_language_note(mom, profile)
+
+    def _digest(
+        self, client: LLMClient, turns: Sequence[DialogueTurn]
+    ) -> list[DialogueDigest]:
+        cfg = self.ctx.settings.llm
+        chunks = chunk_turns(turns, cfg.max_chars_per_chunk)
+        digests: list[DialogueDigest] = []
+        for index, chunk in enumerate(chunks, start=1):
+            digests.append(
+                client.chat_json(
+                    DIGEST_SYSTEM,
+                    build_digest_prompt(format_dialogue(chunk), index, len(chunks)),
+                    DialogueDigest,
+                    think=False,
+                )
+            )
+        return digests
+
+    # -- regenerate only Stage 7 for a finished job -------------------------
+    def _fallback_mom(
+        self, raw: RawTranscript, turns: Sequence[DialogueTurn], note: str = ""
+    ) -> MinutesOfMeeting:
+        stem = Path(raw.audio_path).stem
+        summary = (
+            "The local LLM was unavailable, so no summary was generated. "
+            "The transcript was romanised into Latin script by the built-in "
+            "rule-based transliterator (no model), and the verbatim native-script "
+            "text is kept alongside it in dialogue.json."
+        )
+        return MinutesOfMeeting(
+            title=f"Meeting {stem}",
+            participants=sorted({turn.speaker_id for turn in turns}),
+            executive_summary=f"{note} {summary}".strip() if note else summary,
+            language_notes=(
+                "Rule-based romanisation only (text_roman_source=\"rule\"); minutes "
+                "were skipped. Rerun the job with the LLM server available to "
+                "regenerate both."
+            ),
+        )
+
+
+def _with_language_note(
+    mom: MinutesOfMeeting, profile: LanguageProfile
+) -> MinutesOfMeeting:
+    """Record the detected language on the artifact, next to any other note."""
+    notes = " ".join(part for part in (language_note(profile), mom.language_notes) if part)
+    return mom.model_copy(update={"language_notes": notes})
+
+
+def _with_participants(mom: MinutesOfMeeting, turns: Sequence[DialogueTurn]) -> MinutesOfMeeting:
+    """Fill participants from the dialogue when the model left them empty.
+
+    Who spoke is a fact in ``dialogue.json``, not something to ask a model for.
+    """
+    if mom.participants:
+        return mom
+    speakers = sorted({turn.speaker_id for turn in turns})
+    return mom.model_copy(update={"participants": speakers})
+
+
+class _JobDirContext:
+    """Just enough PipelineContext for Stage 7 to run outside a pipeline."""
+
+    def __init__(self, settings: Settings, job_dir: Path) -> None:
+        self.settings = settings
+        self.job_dir = Path(job_dir)
+        self.job_id = self.job_dir.name
+
+    def load_artifact(self, name: str, model: Any) -> Any:
+        return model.model_validate_json((self.job_dir / name).read_text(encoding="utf-8"))
+
+    def save_artifact(self, name: str, artifact: Any) -> None:
+        (self.job_dir / name).write_text(artifact.model_dump_json(indent=2), encoding="utf-8")
+
+
+def regenerate_minutes(
+    job_dir: Path, settings: Settings
+) -> tuple[MinutesOfMeeting, dict[str, float], list[str]]:
+    """Write minutes again from an existing ``dialogue.json``.
+
+    A full rerun costs ~20 minutes of ASR to change nothing in the audio; the
+    only input the minutes need is the dialogue. Raises ``LLMError`` when the
+    model server is down or the model is not pulled, so the caller can say so.
+    """
+    job_dir = Path(job_dir)
+    dialogue = MergedDialogue.model_validate_json(
+        (job_dir / "dialogue.json").read_text(encoding="utf-8")
+    )
+    raw = RawTranscript.model_validate_json(
+        (job_dir / "raw_transcript.json").read_text(encoding="utf-8")
+    )
+    turns = list(dialogue.turns)
+    if not turns:
+        raise StageError("dialogue.json holds no turns")
+    flagged = sum(1 for turn in turns if turn.low_confidence)
+    note = confidence_note(flagged, len(turns))
+    stage = LLMPostprocessStage(_JobDirContext(settings, job_dir))
+    with stage._client() as client:
+        stage._require_model(client)
+        mom = stage._minutes(client, turns, raw)
+        stage._record_generation(client)
+        client.unload()
+    mom = _with_participants(mom, turns)
+    if note:
+        mom = mom.model_copy(
+            update={
+                "executive_summary": f"{note} {mom.executive_summary}".strip(),
+                "language_notes": " ".join(part for part in (note, mom.language_notes) if part),
+            }
+        )
+    backend = "ort_genai" if settings.llm.backend == "ort_genai" else settings.llm.provider
+    model = (
+        settings.llm.genai_model_dir.name
+        if settings.llm.backend == "ort_genai" and settings.llm.genai_model_dir
+        else settings.llm.model
+    )
+    mom = mom.model_copy(update={"generated_by": f"{backend}:{model}"})
+    (job_dir / "mom.json").write_text(mom.model_dump_json(indent=2), encoding="utf-8")
+    return mom, stage.metrics, stage.warnings

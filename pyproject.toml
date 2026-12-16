@@ -1,0 +1,125 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "audio-intelligence"
+version = "0.1.0"
+description = "100% on-premise multilingual (Urdu / Punjabi / English) meeting audio intelligence pipeline"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = { text = "Proprietary" }
+
+# Everything pinned: the GPU image must resolve identically on every host.
+dependencies = [
+  # --- contracts & config -------------------------------------------------
+  "pydantic==2.10.4",
+  "pydantic-settings==2.7.0",
+  # --- api / orchestration -------------------------------------------------
+  "fastapi==0.115.6",
+  "uvicorn[standard]==0.34.0",
+  "python-multipart==0.0.20",
+  "celery==5.4.0",
+  "redis==6.1.0",
+  # kombu 5.4's redis transport requires redis-py >= 6.1.0; celery's redis extra
+  # caps redis < 6.0, so drop the extra and pin redis-py directly.
+  "kombu==5.4.0",
+  "sqlalchemy==2.0.36",
+  "psycopg[binary]==3.2.3",
+  "boto3==1.35.90",
+  "httpx==0.28.1",
+  # --- numeric / audio io --------------------------------------------------
+  # WAV I/O uses the stdlib `wave` module; every internal asset is 16 kHz mono
+  # PCM16, so no extra audio-IO dependency is required.
+  # pyannote.metrics 4.0.0 requires numpy>=2.2.2; scipy 1.15+ accepts numpy 2.
+  "numpy>=2.2.2,<2.3",
+  "scipy>=1.15,<1.17",
+  # --- ml runtime ----------------------------------------------------------
+  # torch is re-installed from the CUDA wheel index inside Dockerfile.gpu.
+  # 2.8.0 is the version pyannote.audio 4.0.x pins; the CPU image installs the
+  # same version from the CPU wheel index.
+  "torch==2.8.0",
+  "torchaudio==2.8.0",
+  "faster-whisper==1.0.3",
+  "ctranslate2==4.4.0",
+  # CPU ONNX stack: every audio model runs through CPUExecutionProvider.
+  "onnx==1.17.0",
+  "onnxscript>=0.2",
+  "onnxruntime==1.20.1",
+  "optimum[onnxruntime]==1.24.0",
+  "transformers==4.46.3",
+  # pyannote.audio 4.0.3 requires soundfile>=0.13.1.
+  "soundfile>=0.13.1,<0.14",
+  # pyannote 4.x loads speaker-diarization-community-1 from a local directory.
+  # 4.0.3 pins torch==2.8.0 and torchcodec==0.7.0 exactly.
+  "pyannote.audio==4.0.3",
+  "pyannote.metrics>=4.0.0",
+  "speechbrain==1.0.1",
+  # pyannote 4 needs hub >= 0.28.1; transformers 4.46 still accepts 0.x.
+  "huggingface-hub==0.28.1",
+  "silero-vad==5.1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==8.3.4",
+  "pytest-asyncio==0.25.0",
+  "pytest-cov==6.0.0",
+  "respx==0.22.0",
+  "ruff==0.8.4",
+  "mypy==1.14.1",
+]
+# MossFormer2 lives in ClearerVoice-Studio and is not on PyPI. Preferred
+# separation backend; `AI_SEPARATION__BACKEND=sepformer` uses SpeechBrain
+# instead, which ships with the base image.
+mossformer2 = [
+  "clearvoice @ git+https://github.com/modelscope/ClearerVoice-Studio.git#subdirectory=clearvoice",
+]
+# Optional in-process Qwen3-32B path (AI_LLM__BACKEND=ort_genai).
+genai = [
+  "onnxruntime-genai==0.4.0",
+]
+# Optional music-bed stripping (AI_DENOISE__ENABLE_DEMUCS=true). Demucs main
+# caps torchaudio, so it is not part of the base install any more.
+demucs = [
+  "demucs @ https://github.com/adefossez/demucs/archive/refs/heads/main.tar.gz",
+]
+
+[project.scripts]
+ai-pipeline = "src.pipeline.runner:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["config", "src"]
+
+# Demucs is pulled from a source archive (see dependencies); hatchling refuses a
+# direct reference unless this is explicitly allowed.
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "gpu: requires a CUDA device and downloaded model weights",
+  "slow: long running integration test",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "C4", "RUF"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+ignore_missing_imports = true
+exclude = ["eval/", "tests/"]
+
+[tool.coverage.run]
+source = ["src", "config"]
+omit = ["*/tests/*"]

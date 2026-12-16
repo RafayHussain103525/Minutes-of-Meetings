@@ -1,0 +1,325 @@
+"""HTTP client for a local OpenAI-compatible LLM (vLLM or Ollama).
+
+Structured output is enforced by JSON schema, not by prompt-wishing: vLLM gets
+``response_format={"type": "json_schema"}`` (or ``guided_json``), Ollama gets the
+schema in ``format``. Validation failures trigger one repair round trip with the
+validator error attached, then a typed error.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import socket
+import time
+from types import TracebackType
+from typing import Any, TypeVar
+from urllib.parse import urlparse, urlunparse
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from config.settings import LLMSettings
+from src.utils.logging import get_logger
+
+log = get_logger(__name__)
+
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
+_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$")
+
+
+class LLMError(RuntimeError):
+    """The local model returned something unusable."""
+
+
+class LLMUnavailableError(LLMError):
+    """The server is down / unreachable / returned 5xx."""
+
+
+def ipv4_base_url(url: str) -> str:
+    """Rewrite a host name to its first IPv4 address.
+
+    ``host.docker.internal`` also has an IPv6 address the container cannot
+    route. httpx tries the addresses in order and reports the *last* error, so
+    a plain "connection refused" on IPv4 was hidden behind "[Errno 101]
+    Network is unreachable" from the IPv6 attempt. Resolving IPv4 first makes
+    the error message name the real problem. An IP literal or an unresolvable
+    name is returned unchanged: the real error must stay visible.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return url
+    try:
+        socket.inet_aton(host)
+        return url  # already an IPv4 literal
+    except OSError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return url
+    if not infos:
+        return url
+    address = infos[0][4][0]
+    netloc = address if parsed.port is None else f"{address}:{parsed.port}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+def extract_json(text: str) -> Any:
+    """Parse a JSON object out of a chat completion, tolerating prose fences."""
+    if not text or not text.strip():
+        raise LLMError("empty response from local model")
+    candidate = _FENCE.sub("", text.strip())
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        pass
+
+    start = candidate.find("{")
+    while start != -1:
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(candidate)):
+            char = candidate[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(candidate[start : index + 1])
+                    except json.JSONDecodeError:
+                        break
+        start = candidate.find("{", start + 1)
+    raise LLMError(f"no JSON object in model response: {text[:400]!r}")
+
+
+class LLMClient:
+    def __init__(self, settings: LLMSettings, http_client: httpx.Client | None = None) -> None:
+        self.settings = settings
+        self._owns_client = http_client is None
+        # Qwen3-32B on 12 CPU cores generates at roughly 2-5 tok/s. A 60 s
+        # read timeout turned a working CPU run into "llm_used=0" every time;
+        # 900 s is the configured budget for one long JSON answer.
+        timeout = max(settings.timeout_seconds, settings.request_timeout_s)
+        self.base_url = settings.base_url.rstrip("/")
+        self._client = http_client or httpx.Client(
+            base_url=ipv4_base_url(self.base_url),
+            timeout=httpx.Timeout(timeout, connect=10.0),
+        )
+        # Generation rate, measured per call: Ollama reports eval_count and
+        # eval_duration. Sizing chunks and the timeout from real tokens/s is
+        # the only way to know whether 4096 tokens fits in 900 s on this CPU.
+        self.stats: dict[str, float] = {"calls": 0.0, "tokens": 0.0, "generation_s": 0.0}
+
+    @property
+    def tokens_per_second(self) -> float:
+        seconds = self.stats["generation_s"]
+        return round(self.stats["tokens"] / seconds, 2) if seconds > 0 else 0.0
+
+    def probe(self) -> dict[str, Any]:
+        """Report precisely whether the server is up and the model is pulled."""
+        requested = self.settings.model
+        try:
+            response = self._client.get("/api/tags", timeout=10.0)
+        except httpx.TransportError as exc:
+            return {
+                "status": "server_unreachable",
+                "requested": requested,
+                "base_url": self.base_url,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if response.status_code >= 400:
+            return {
+                "status": "server_error",
+                "requested": requested,
+                "code": response.status_code,
+                "error": response.text[:200],
+            }
+        try:
+            available = [str(item.get("name")) for item in response.json().get("models", [])]
+        except (ValueError, AttributeError):
+            return {"status": "server_error", "requested": requested, "error": "non-JSON /api/tags"}
+        found = requested in available or f"{requested}:latest" in available
+        return {
+            "status": "ok" if found else "model_missing",
+            "requested": requested,
+            "available": available,
+        }
+
+    def unload(self) -> bool:
+        """Ask Ollama to free the model (keep_alive 0) so ASR gets the RAM back."""
+        if self.settings.provider != "ollama":
+            return False
+        try:
+            self._client.post(
+                "/api/generate",
+                json={"model": self.settings.model, "keep_alive": 0},
+                timeout=60.0,
+            )
+        except httpx.HTTPError as exc:
+            log.warning("llm.unload_failed", error=str(exc))
+            return False
+        return True
+
+    # -- lifecycle ----------------------------------------------------------
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> LLMClient:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    # -- public API ---------------------------------------------------------
+    def chat_json(
+        self, system: str, user: str, schema: type[SchemaT], *, think: bool | None = None
+    ) -> SchemaT:
+        last_error: Exception | None = None
+        prompt = user
+        for attempt in range(1, self.settings.max_retries + 1):
+            try:
+                payload = self._payload(system, prompt, schema, think=think)
+                data = self._post(payload)
+                self._record_stats(data)
+                content = self._content(data)
+                parsed = extract_json(content)
+                return schema.model_validate(parsed)
+            except ValidationError as exc:
+                last_error = exc
+                log.warning(
+                    "llm.schema_violation",
+                    attempt=attempt,
+                    errors=len(exc.errors()),
+                    hint=exc.errors()[0].get("msg") if exc.errors() else None,
+                )
+                prompt = (
+                    f"{user}\n\nYour previous reply failed schema validation. "
+                    f"Fix these errors and return JSON only, nothing else:\n{exc}"
+                )
+            except (httpx.HTTPError, LLMError) as exc:
+                last_error = exc
+                log.warning("llm.request_failed", attempt=attempt, error=str(exc))
+            time.sleep(self.settings.retry_backoff_s * attempt)
+        raise LLMError(
+            f"local LLM failed after {self.settings.max_retries} attempts: {last_error}"
+        ) from last_error
+
+    def _record_stats(self, data: dict[str, Any]) -> None:
+        """Accumulate generation counters when the server reports them."""
+        self.stats["calls"] += 1.0
+        tokens = data.get("eval_count")
+        duration_ns = data.get("eval_duration")
+        if isinstance(tokens, (int, float)):
+            self.stats["tokens"] += float(tokens)
+        if isinstance(duration_ns, (int, float)) and duration_ns:
+            self.stats["generation_s"] += float(duration_ns) / 1e9
+
+    # -- transport ----------------------------------------------------------
+    def _payload(
+        self,
+        system: str,
+        user: str,
+        schema: type[BaseModel],
+        *,
+        think: bool | None = None,
+    ) -> dict[str, Any]:
+        schema_json = schema.model_json_schema()
+        want_think = self.settings.think if think is None else bool(think)
+        # Qwen3 honours /no_think in the system turn; Ollama also takes the
+        # boolean. Both are sent so a model without one of them still behaves.
+        system_text = system if want_think else f"{system}\n\n/no_think"
+        messages = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": user},
+        ]
+        if self.settings.provider == "ollama":
+            return {
+                "model": self.settings.model,
+                "messages": messages,
+                "stream": False,
+                "think": want_think,
+                "format": schema_json,
+                "options": {
+                    "temperature": self.settings.temperature,
+                    "top_p": self.settings.top_p,
+                    "num_predict": self.settings.max_tokens,
+                    "num_thread": self.settings.num_thread,
+                    "num_ctx": self.settings.num_ctx,
+                },
+            }
+
+        payload: dict[str, Any] = {
+            "model": self.settings.model,
+            "messages": messages,
+            "temperature": self.settings.temperature,
+            "top_p": self.settings.top_p,
+            "max_tokens": self.settings.max_tokens,
+            "stream": False,
+        }
+        mode = self.settings.structured_output_mode
+        if mode == "json_schema":
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.__name__,
+                    "schema": schema_json,
+                    "strict": True,
+                },
+            }
+        elif mode == "json_object":
+            payload["response_format"] = {"type": "json_object"}
+        else:  # vLLM's legacy guided decoding extension
+            payload["guided_json"] = schema_json
+        return payload
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        path = "/api/chat" if self.settings.provider == "ollama" else "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if self.settings.api_key is not None:
+            headers["Authorization"] = f"Bearer {self.settings.api_key.get_secret_value()}"
+        try:
+            response = self._client.post(path, json=payload, headers=headers)
+        except httpx.TransportError as exc:
+            raise LLMUnavailableError(
+                f"cannot reach local LLM at {self.settings.base_url}: {exc}"
+            ) from exc
+        if response.status_code >= 500:
+            raise LLMUnavailableError(
+                f"local LLM returned {response.status_code}: {response.text[:300]}"
+            )
+        if response.status_code >= 400:
+            raise LLMError(
+                f"local LLM rejected the request ({response.status_code}): {response.text[:500]}"
+            )
+        try:
+            return response.json()
+        except json.JSONDecodeError as exc:
+            raise LLMError("local LLM returned non-JSON body") from exc
+
+    def _content(self, data: dict[str, Any]) -> str:
+        if self.settings.provider == "ollama":
+            message = data.get("message") or {}
+            return str(message.get("content") or "")
+        try:
+            return str(data["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"unexpected completion shape: {list(data)[:6]}") from exc

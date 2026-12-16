@@ -1,0 +1,5 @@
+slice 40.0s
+model loaded 15.5s
+lang=ur p=1.00 started 16.3s
+[ 60.00-100.35] lp=-0.57 cr=0.57 :: موسیقی
+SEGMENTS 1 total 32.2s

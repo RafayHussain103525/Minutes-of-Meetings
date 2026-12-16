@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run the test suite before every local commit and merge commit.
+# Enabled with: git config core.hooksPath scripts/git-hooks
+set -e
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PY=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+else
+  PY="python"
+fi
+
+echo "[pre-commit] running tests with $PY ..."
+PYTHONIOENCODING=utf-8 "$PY" -m pytest -q -o addopts="" tests
+echo "[pre-commit] tests passed"

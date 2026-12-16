@@ -1,0 +1,53 @@
+{
+  "_comment": "Partial ground truth for the only measured clip. Only facts stated in the supervisor brief are recorded. Everything else is UNKNOWN: do not add words that were not confirmed. Word recall against this file is therefore a floor, not a WER.",
+  "case": "ptt_2026-12-02",
+  "audio": "data/bench/ptt_2026-12-02.ogg",
+  "also_at": "data/uploads/4ae5785d0771499ab2cfff3e6468ea9d.ogg",
+  "duration_s": 157.6,
+  "speakers": {
+    "true_count": 4,
+    "note": "four people speak; a loud background video also carries voices"
+  },
+  "background_video": {
+    "start_s": 15.0,
+    "end_s": 41.0,
+    "note": "loud background video, audible past 01:25 as well; not a meeting participant"
+  },
+  "phrases": [
+    {
+      "id": "P1",
+      "at_s": 2.0,
+      "roman": "Sheru bhai ... dikhaya bhanje ne",
+      "native": "شیرو بھائی دکھایا بھانجے نے",
+      "devanagari": "शेरू भाई दिखाया भांजे ने",
+      "note": "start of the clip (approx 00:02)"
+    },
+    {
+      "id": "P2",
+      "at_s": 129.0,
+      "roman": "Sheru bhai ne",
+      "native": "شیرو بھائی نے",
+      "devanagari": "शेरू भाई ने",
+      "note": "approx 02:09"
+    },
+    {
+      "id": "P3",
+      "at_s": 134.0,
+      "roman": "dimaag fresh karne aaya",
+      "native": "دماغ فریش کرنے آیا",
+      "devanagari": "दिमाग फ्रेश करने आया",
+      "note": "approx 02:14"
+    },
+    {
+      "id": "P4",
+      "at_s": 139.0,
+      "roman": "baba ithe aa gaye",
+      "native": "بابا اتھے آ گئے",
+      "devanagari": "बाबा इथे आ गए",
+      "note": "approx 02:19"
+    }
+  ],
+  "_native_note": "The native and devanagari fields are transliterations of the confirmed Roman phrases, not extra evidence: they exist so an Urdu decode and a Devanagari decode are scored on the same words.",
+  "unknown": "Every other word of the clip. No full transcript exists on disk, so no WER can be computed.",
+  "tolerance_s": 8.0
+}

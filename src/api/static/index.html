@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Meeting Audio Intelligence</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel-2: #1c2330; --line: #2a3240;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #4f9cf9; --ok: #4ade80;
+    --warn: #fbbf24; --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    padding: 18px 24px; border-bottom: 1px solid var(--line);
+    display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap;
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  main { max-width: 1080px; margin: 0 auto; padding: 22px 20px 60px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 18px; margin-bottom: 18px;
+  }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em;
+       color: var(--muted); margin: 0 0 14px; font-weight: 600; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 5px; }
+  input[type=text], input[type=url], input[type=file] {
+    width: 100%; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    font: inherit;
+  }
+  input[type=file] { padding: 8px; }
+  button {
+    background: var(--accent); color: #06121f; border: 0; border-radius: 8px;
+    padding: 10px 16px; font: inherit; font-weight: 650; cursor: pointer;
+  }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .row > .grow { flex: 1 1 320px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .hint {
+    background: rgba(79,156,249,.08); border: 1px solid rgba(79,156,249,.3);
+    border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #bcd4f5;
+    margin-top: 12px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase;
+       letter-spacing: .05em; font-weight: 600; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--panel-2); }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .pill.queued, .pill.running { background: rgba(251,191,36,.15); color: var(--warn); }
+  .pill.succeeded { background: rgba(74,222,128,.15); color: var(--ok); }
+  .pill.failed, .pill.cancelled { background: rgba(248,113,113,.15); color: var(--bad); }
+  .bar { height: 5px; background: var(--line); border-radius: 999px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--accent); width: 0; }
+  .turn {
+    display: grid; grid-template-columns: 74px 88px 1fr; gap: 10px;
+    padding: 7px 0; border-bottom: 1px solid rgba(42,50,64,.6);
+  }
+  .turn .t { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; }
+  .turn .spk { color: var(--accent); font-weight: 600; font-size: 13px; }
+  .turn.flagged .spk::after { content: " ⚠"; color: var(--warn); }
+  .turn.overlap .spk::before { content: "⇄ "; }
+  .native { direction: rtl; text-align: right; }
+  .mom h3 { font-size: 15px; margin: 16px 0 6px; }
+  .mom p, .mom li { color: #d4dde8; }
+  .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 6px;
+         padding: 1px 6px; color: var(--muted); margin-left: 6px; }
+  .err { color: var(--bad); font-size: 13px; margin-top: 10px; white-space: pre-wrap; }
+  .hidden { display: none !important; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Meeting Audio Intelligence</h1>
+  <span class="sub">Urdu · English · Hinglish → Roman transcript + minutes</span>
+</header>
+
+<main>
+  <section class="card">
+    <h2>Upload a recording</h2>
+    <form id="upload-form">
+      <div class="row">
+        <div class="grow">
+          <label for="file">Audio or video file (wav, mp3, m4a, mp4, mkv, webm, flac, ogg)</label>
+          <input id="file" type="file" name="file" accept=".wav,.mp3,.m4a,.mp4,.mkv,.webm,.flac,.ogg" required />
+        </div>
+        <button id="upload-btn" type="submit">Upload and transcribe</button>
+      </div>
+      <div id="upload-msg" class="muted" style="margin-top:10px"></div>
+    </form>
+    <div class="hint">
+      A job runs on the worker and takes minutes, not seconds. Keep this page open;
+      the job list refreshes itself.
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Import from Google Meet or Zoom</h2>
+    <form id="link-form">
+      <label for="url">Share link to the recording</label>
+      <input id="url" type="url" placeholder="https://us02web.zoom.us/rec/download/....mp4?..." required />
+      <div class="row">
+        <div class="grow">
+          <label for="filename">File name (use this when the link has no .mp4 / .m4a ending)</label>
+          <input id="filename" type="text" placeholder="standup-2026-12-09.mp4" />
+        </div>
+        <div class="grow">
+          <label for="token">Access token (only if the link needs one)</label>
+          <input id="token" type="text" placeholder="optional" />
+        </div>
+        <button id="link-btn" type="submit">Fetch and transcribe</button>
+      </div>
+      <div id="link-msg" class="muted" style="margin-top:10px"></div>
+    </form>
+    <div class="hint">
+      The service joins no live call. Record the meeting in Meet or Zoom first, then
+      paste the link to that recording here. For a live call, a recorder bot account
+      is needed — that is not part of this service.
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between; margin-bottom:10px">
+      <h2 style="margin:0">Jobs</h2>
+      <button class="ghost" id="refresh" type="button">Refresh</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Created</th><th>File</th><th>Status</th><th>Stage</th><th style="width:120px">Progress</th></tr>
+      </thead>
+      <tbody id="jobs"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card hidden" id="detail">
+    <div class="row" style="justify-content:space-between; margin-bottom:8px">
+      <h2 style="margin:0" id="detail-title">Job</h2>
+      <div class="row">
+        <button class="ghost" id="toggle-script" type="button">Show native script</button>
+        <button class="ghost" id="close-detail" type="button">Close</button>
+      </div>
+    </div>
+    <div id="detail-meta" class="muted"></div>
+    <div id="detail-error" class="err"></div>
+    <div id="detail-mom" class="mom"></div>
+    <h3 style="font-size:14px; margin:20px 0 8px; color:var(--muted)">Transcript</h3>
+    <div id="detail-turns"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let selected = null;
+let showNative = false;
+let timer = null;
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+function clock(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  const h = String(Math.floor(total / 3600)).padStart(2, "0");
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+  const s = String(total % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
+function when(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? "" : d.toLocaleString();
+}
+
+async function json(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    let detail = response.statusText;
+    try { detail = (await response.json()).detail ?? detail; } catch (_) {}
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+async function loadJobs() {
+  try {
+    const jobs = await json("/api/v1/jobs?limit=50");
+    if (!jobs.length) {
+      $("jobs").innerHTML = '<tr><td colspan="5" class="muted">No jobs yet.</td></tr>';
+      return;
+    }
+    $("jobs").innerHTML = jobs.map((job) => `
+      <tr data-id="${esc(job.id)}">
+        <td class="muted">${esc(when(job.created_at))}</td>
+        <td>${esc(job.source_filename)}</td>
+        <td><span class="pill ${esc(job.status)}">${esc(job.status)}</span></td>
+        <td class="muted">${esc(job.current_stage ?? "—")}</td>
+        <td><div class="bar"><span style="width:${Math.round((job.progress || 0) * 100)}%"></span></div></td>
+      </tr>`).join("");
+    $("jobs").querySelectorAll("tr[data-id]").forEach((row) => {
+      row.addEventListener("click", () => openJob(row.dataset.id));
+    });
+  } catch (error) {
+    $("jobs").innerHTML = `<tr><td colspan="5" class="err">${esc(error.message)}</td></tr>`;
+  }
+}
+
+async function openJob(id) {
+  selected = id;
+  showNative = false;
+  $("detail").classList.remove("hidden");
+  $("detail-title").textContent = `Job ${id}`;
+  $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+  await renderJob();
+}
+
+async function renderJob() {
+  if (!selected) return;
+  let job;
+  try {
+    job = await json(`/api/v1/jobs/${selected}`);
+  } catch (error) {
+    $("detail-error").textContent = error.message;
+    return;
+  }
+  $("detail-meta").innerHTML = [
+    esc(job.source_filename),
+    `<span class="pill ${esc(job.status)}">${esc(job.status)}</span>`,
+    job.current_stage ? `stage: ${esc(job.current_stage)}` : "",
+    `${Math.round((job.progress || 0) * 100)}%`,
+  ].filter(Boolean).join(" · ");
+  $("detail-error").textContent = job.error || "";
+
+  await renderTranscript(job);
+  await renderMom(job);
+}
+
+async function renderTranscript(job) {
+  const box = $("detail-turns");
+  if (!["succeeded", "failed", "cancelled", "running"].includes(job.status)) {
+    box.innerHTML = '<p class="muted">Waiting for the worker…</p>';
+    return;
+  }
+  try {
+    const data = await json(`/api/v1/jobs/${job.id}/transcript`);
+    const flagged = data.turns.filter((turn) => turn.low_confidence).length;
+    const rule = data.turns.filter((turn) => turn.text_roman_source === "rule").length;
+    const note = rule
+      ? `<p class="muted">${rule} of ${data.turns.length} turns romanised by the built-in rule-based transliterator (no model).</p>`
+      : "";
+    const turns = data.turns.map((turn) => {
+      const text = showNative ? turn.text_native : (turn.text_roman || turn.text_native);
+      const classes = ["turn"];
+      if (turn.low_confidence) classes.push("flagged");
+      if (turn.simultaneous) classes.push("overlap");
+      return `<div class="${classes.join(" ")}">
+        <div class="t">${esc(clock(turn.start))}</div>
+        <div class="spk">${esc(turn.speaker_id)}</div>
+        <div class="${showNative ? "native" : ""}">${esc(text)}</div>
+      </div>`;
+    }).join("");
+    box.innerHTML = `<p class="muted">${data.turns.length} turns · ${data.speakers.length} speakers · ${flagged} flagged low confidence · ${data.overlap_turns} overlapping</p>${note}${turns}`;
+  } catch (error) {
+    box.innerHTML = `<p class="muted">Transcript not available yet (${esc(error.message)}).</p>`;
+  }
+}
+
+async function renderMom(job) {
+  const box = $("detail-mom");
+  if (!["succeeded", "failed", "cancelled"].includes(job.status)) {
+    box.innerHTML = "";
+    return;
+  }
+  try {
+    const mom = await json(`/api/v1/jobs/${job.id}/mom`);
+    const line = (item) => {
+      if (typeof item === "string") return item;
+      if (item.decision) return item.decision + (item.rationale ? ` — ${item.rationale}` : "");
+      if (item.task) return [item.task, item.owner ? `owner: ${item.owner}` : "",
+                             item.deadline ? `due: ${item.deadline}` : ""].filter(Boolean).join(" · ");
+      if (item.label) return `${item.label}: ${item.value}`;
+      return JSON.stringify(item);
+    };
+    const list = (items) => items && items.length
+      ? `<ul>${items.map((item) => `<li>${esc(line(item))}</li>`).join("")}</ul>`
+      : "";
+    box.innerHTML = `
+      <h3>${esc(mom.title)}<span class="tag">${esc(mom.generated_by || "unknown")}</span></h3>
+      <p>${esc(mom.executive_summary)}</p>
+      ${mom.language_notes ? `<p class="muted">${esc(mom.language_notes)}</p>` : ""}
+      ${mom.decisions.length ? "<h3>Decisions</h3>" + list(mom.decisions) : ""}
+      ${mom.action_items.length ? "<h3>Action items</h3>" + list(mom.action_items) : ""}
+      ${mom.key_figures.length ? "<h3>Key figures</h3>" + list(mom.key_figures) : ""}
+      ${mom.open_questions.length ? "<h3>Open questions</h3>" + list(mom.open_questions) : ""}
+      <p class="muted">JSON: <a href="/api/v1/jobs/${esc(job.id)}/mom" target="_blank">mom.json</a> ·
+      <a href="/api/v1/jobs/${esc(job.id)}/transcript" target="_blank">dialogue.json</a> ·
+      <a href="/api/v1/jobs/${esc(job.id)}/transcript/raw" target="_blank">raw_transcript.json</a></p>`;
+  } catch (error) {
+    box.innerHTML = `<p class="muted">Minutes not available yet (${esc(error.message)}).</p>`;
+  }
+}
+
+$("upload-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("file");
+  if (!input.files.length) return;
+  const button = $("upload-btn");
+  button.disabled = true;
+  $("upload-msg").textContent = "Uploading…";
+  try {
+    const body = new FormData();
+    body.append("file", input.files[0]);
+    const result = await json("/api/v1/jobs", { method: "POST", body });
+    $("upload-msg").textContent = `Queued job ${result.job_id}.`;
+    event.target.reset();
+    await loadJobs();
+    openJob(result.job_id);
+  } catch (error) {
+    $("upload-msg").textContent = `Upload failed: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("link-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("link-btn");
+  button.disabled = true;
+  $("link-msg").textContent = "Fetching the recording…";
+  try {
+    const payload = {
+      url: $("url").value.trim(),
+      filename: $("filename").value.trim() || null,
+      access_token: $("token").value.trim() || null,
+    };
+    const result = await json("/api/v1/jobs/from-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    $("link-msg").textContent = `Queued job ${result.job_id}.`;
+    event.target.reset();
+    await loadJobs();
+    openJob(result.job_id);
+  } catch (error) {
+    $("link-msg").textContent = `Import failed: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("refresh").addEventListener("click", loadJobs);
+$("close-detail").addEventListener("click", () => {
+  $("detail").classList.add("hidden");
+  selected = null;
+});
+$("toggle-script").addEventListener("click", async (event) => {
+  showNative = !showNative;
+  event.target.textContent = showNative ? "Show Roman script" : "Show native script";
+  if (selected) {
+    const job = await json(`/api/v1/jobs/${selected}`);
+    renderTranscript(job);
+  }
+});
+
+loadJobs();
+timer = setInterval(() => {
+  if (!document.hidden) {
+    loadJobs();
+    if (selected) renderJob();
+  }
+}, 5000);
+</script>
+</body>
+</html>

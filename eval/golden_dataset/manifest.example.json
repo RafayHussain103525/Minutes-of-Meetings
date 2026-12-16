@@ -1,0 +1,28 @@
+{
+  "_comment": "Copy this file's structure per case: eval/golden_dataset/<case>/{audio.wav,diarization.json,transcript.json}. Keep SPK_01-style ids; the evaluator also maps speakers by temporal overlap.",
+  "case": "office_sync_2026_02_11",
+  "audio": "audio.wav",
+  "sample_rate": 16000,
+  "speakers": {
+    "SPK_01": "Rafay (finance)",
+    "SPK_02": "Hamza (operations)",
+    "SPK_03": "Ayesha (procurement)"
+  },
+  "diarization": {
+    "turns": [
+      { "start": 0.42, "end": 5.18, "speaker_id": "SPK_01" },
+      { "start": 5.31, "end": 9.02, "speaker_id": "SPK_02" },
+      { "start": 9.05, "end": 12.4, "speaker_id": "SPK_01" }
+    ]
+  },
+  "transcript": {
+    "turns": [
+      {
+        "speaker_id": "SPK_01",
+        "start": 0.42,
+        "text": "Assalam o alaikum, costing ka updated version share kar diya hai"
+      },
+      { "speaker_id": "SPK_02", "start": 5.31, "text": "Quoted amount two million rupees tha" }
+    ]
+  }
+}

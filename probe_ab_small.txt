@@ -1,0 +1,5 @@
+slice 60.0s sr=16000
+=== small lang=auto -> ur p=0.37 ===
+SEGMENTS 0
+slice 60.0s sr=16000
+=== small lang=ur -> ur p=1.00 ===
