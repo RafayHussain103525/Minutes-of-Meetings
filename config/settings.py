@@ -227,8 +227,10 @@ class ASRSettings(_Section):
     # One request per window: a 157 s speaker track in one call is one long
     # decode and the model starts summarizing instead of transcribing.
     audio_llm_max_clip_s: float = 30.0
-    # Deterministic verbatim transcription (GBNF/sampling near zero).
-    audio_llm_temperature: float = 0.1
+    # Deterministic verbatim transcription (greedy decoding).
+    audio_llm_temperature: float = 0.0
+    # Hard cap on one clip's answer: a looping decode must never run forever.
+    audio_llm_max_tokens: int = 512
     # Gemma 4 thinks by default; empty omits the field (Qwen3-Omni has no
     # reasoning mode and does not need it).
     audio_llm_reasoning_effort: str = ""

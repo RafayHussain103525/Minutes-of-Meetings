@@ -756,6 +756,7 @@ class TranscribeStage(BaseStage):
             prompt=cfg.audio_llm_prompt or None,
             glossary=glossary,
             temperature=cfg.audio_llm_temperature,
+            max_tokens=cfg.audio_llm_max_tokens,
             reasoning_effort=cfg.audio_llm_reasoning_effort,
             timeout_s=cfg.audio_llm_timeout_s,
         )

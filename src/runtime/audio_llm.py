@@ -268,7 +268,8 @@ class AudioLLMTranscriber:
         prompt: str | None = None,
         system_prompt: str | None = None,
         glossary: Sequence[str] | None = None,
-        temperature: float = 0.1,
+        temperature: float = 0.0,
+        max_tokens: int = 512,
         reasoning_effort: str = "",
         timeout_s: float = 600.0,
         http_client: httpx.Client | None = None,
@@ -285,6 +286,7 @@ class AudioLLMTranscriber:
         self.prompt = prompt or DEFAULT_CHAT_PROMPT
         self.system_prompt = system_prompt or build_transcribe_system(glossary or [])
         self.temperature = float(temperature)
+        self.max_tokens = int(max_tokens)
         self.reasoning_effort = (reasoning_effort or "").strip()
         self.timeout_s = float(timeout_s)
         self.stats: dict[str, float] = {"clips": 0.0, "audio_s": 0.0, "wall_s": 0.0}
@@ -386,6 +388,7 @@ class AudioLLMTranscriber:
                 },
             ],
             "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
             "stream": False,
         }
         if self.reasoning_effort:

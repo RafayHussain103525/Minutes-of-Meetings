@@ -161,6 +161,7 @@ def test_chat_payload_has_system_prompt_and_input_audio():
     payload = transcriber.build_chat_payload(encoded)
     assert payload["model"] == "Qwen3-Omni-30B-A3B-Instruct-Q4_K_M"
     assert payload["temperature"] == 0.1
+    assert payload["max_tokens"] == 512
     assert payload["stream"] is False
     assert "reasoning_effort" not in payload
     system = payload["messages"][0]["content"]
@@ -169,6 +170,15 @@ def test_chat_payload_has_system_prompt_and_input_audio():
     content = payload["messages"][1]["content"]
     audio_block = next(block for block in content if block["type"] == "input_audio")
     assert audio_block["input_audio"] == {"data": encoded, "format": "wav"}
+
+
+def test_default_transcriber_is_greedy_and_capped():
+    transcriber = AudioLLMTranscriber("http://localhost:11435", "qwen3-omni")
+    payload = transcriber.build_chat_payload("AAAA")
+    assert payload["temperature"] == 0.0
+    assert payload["max_tokens"] == 512
+    assert ASRSettings().audio_llm_temperature == 0.0
+    assert ASRSettings().audio_llm_max_tokens == 512
 
 
 def test_system_prompt_template_matches_master_prompt():
@@ -262,11 +272,17 @@ def test_openai_compatible_payload_and_endpoint():
 def test_openai_compatible_probe_reads_models_list():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/models"
+        # llama-server reports the full GGUF path (Windows backslashes too).
         return httpx.Response(
             200,
             json={
                 "object": "list",
-                "data": [{"id": "Qwen3-Omni-30B-A3B-Instruct-Q4_K_M", "object": "model"}],
+                "data": [
+                    {
+                        "id": "D:\\models\\qwen3-omni\\Qwen3-Omni-30B-A3B-Instruct-Q4_K_M.gguf",
+                        "object": "model",
+                    }
+                ],
             },
         )
 

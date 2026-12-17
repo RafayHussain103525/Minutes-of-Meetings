@@ -58,7 +58,11 @@ $arguments = @(
     "--threads", "12",
     "--threads-batch", "12",
     "--jinja",
-    "--no-warmup"
+    "--no-warmup",
+    # D: is a hard disk: mmap re-reads weights from disk on every token.
+    # Load the weights into RAM once (load-mode none) and keep one slot.
+    "--load-mode", "none",
+    "--parallel", "1"
 )
 Write-Host "Starting llama-server on port $Port ..."
 $proc = Start-Process -FilePath $LlamaServer -ArgumentList $arguments `
@@ -66,7 +70,7 @@ $proc = Start-Process -FilePath $LlamaServer -ArgumentList $arguments `
     -WindowStyle Hidden -PassThru
 Write-Host "PID $($proc.Id); log: $logPath"
 
-$deadline = (Get-Date).AddSeconds(180)
+$deadline = (Get-Date).AddSeconds(420)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 3
     if ($proc.HasExited) { throw "llama-server exited early; see $logPath.err" }
@@ -78,4 +82,4 @@ while ((Get-Date) -lt $deadline) {
         }
     } catch { }
 }
-throw "llama-server did not become ready within 180 s; see $logPath.err"
+throw "llama-server did not become ready within 420 s; see $logPath.err"

@@ -36,6 +36,8 @@ nohup "$LLAMA_SERVER" \
   --threads 12 \
   --threads-batch 12 \
   --jinja \
-  --no-warmup > "$LOG" 2>&1 &
+  --no-warmup \
+  --load-mode none \
+  --parallel 1 > "$LOG" 2>&1 &
 echo $! > "$LOG_DIR/llama-server-omni.pid"
 echo "Started llama-server PID $(cat "$LOG_DIR/llama-server-omni.pid"); log: $LOG"

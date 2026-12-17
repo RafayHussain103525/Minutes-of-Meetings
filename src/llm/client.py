@@ -174,8 +174,14 @@ class LLMClient:
                 for item in items
                 if isinstance(item, dict)
             ]
+            # llama-server reports the full GGUF path (Windows backslashes too).
+            # llama-server reports the full GGUF path (Windows backslashes too)
+            # and sometimes the ".gguf" suffix on the id.
             found = any(
-                name == requested or name.endswith(f"/{requested}") for name in available
+                name == requested
+                or name.replace("\\", "/").rsplit("/", 1)[-1]
+                in (requested, f"{requested}.gguf")
+                for name in available
             )
         return {
             "status": "ok" if found else "model_missing",
