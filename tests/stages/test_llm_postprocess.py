@@ -145,6 +145,30 @@ def test_stage_writes_romanised_dialogue_and_mom(monkeypatch, ctx, transcript):
     assert mom.generated_by and "vllm" in mom.generated_by
 
 
+def test_failing_romanisation_batch_splits_and_completes(monkeypatch, ctx, transcript):
+    from src.llm.client import LLMError
+
+    calls: list[int] = []
+
+    class SplittingClient(FakeLLMClient):
+        def chat_json(self, system: str, user: str, schema, **_kwargs):
+            if schema is RomanisedBlock:
+                ids = re.findall(r"\[(T\d{4}) \|", user)
+                calls.append(len(ids))
+                if len(ids) > 1:
+                    raise LLMError("answer truncated")
+            return super().chat_json(system, user, schema, **_kwargs)
+
+    monkeypatch.setattr("src.stages.llm_postprocess.LLMClient", SplittingClient)
+    report = LLMPostprocessStage(ctx).run()
+
+    assert report.status is StageStatus.SUCCEEDED
+    assert calls[0] == 3
+    assert calls.count(1) == 3
+    dialogue = ctx.load_artifact("dialogue.json", MergedDialogue)
+    assert all(turn.text_roman.startswith("roman T") for turn in dialogue.turns)
+
+
 def test_llm_outage_degrades_but_keeps_transcript(monkeypatch, ctx, transcript):
     class DownClient(FakeLLMClient):
         def chat_json(self, system: str, user: str, schema, **_kwargs):

@@ -1,0 +1,24 @@
+# Single-container stack: dashboard + API + Celery worker + SQLite database +
+# local Redis broker, all in one image. The pipeline artifacts stay in ./data.
+#
+# Built on the existing CPU pipeline image (heavy ML dependencies are already
+# baked in), then the current source/config is copied on top so every rebuild
+# carries the latest code. Start with docker-compose.single.yml.
+ARG BASE_IMAGE=audio-intelligence:omni-test
+FROM ${BASE_IMAGE}
+
+USER root
+# Redis is only the Celery broker; job state lives in SQLite on /data.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends redis-server \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY config ./config
+COPY src ./src
+COPY scripts/run_allinone.sh /usr/local/bin/run_allinone.sh
+RUN chmod +x /usr/local/bin/run_allinone.sh \
+    && chown -R appuser:appuser /app
+
+USER appuser
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/run_allinone.sh"]

@@ -25,6 +25,8 @@ Stage 3 starts (``src.pipeline.vram``).
 
 from __future__ import annotations
 
+import math
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -172,53 +174,149 @@ class DenoiseStage(BaseStage):
         except ORTModelMissingError as exc:
             raise StageDependencyError(str(exc)) from exc
 
-        samples, sample_rate = audio.read_wav(source)
-        if sample_rate != cfg.mossformer_sample_rate:
-            samples = audio.resample_audio(samples, sample_rate, cfg.mossformer_sample_rate)
-            sample_rate = cfg.mossformer_sample_rate
-        window = int(round(cfg.mossformer_window_s * sample_rate))
-        hop = max(1, window - int(round(cfg.mossformer_overlap_s * sample_rate)))
-        fade = max(0, window - hop)
-        starts = window_starts(samples.size, window, hop)
-
-        output = np.zeros(samples.size, dtype=np.float32)
-        for start in starts:
-            chunk = samples[start : start + window]
-            if chunk.size < window:  # last window: zero pad, then trim
-                chunk = np.pad(chunk, (0, window - chunk.size))
-            residual = chunk.astype(np.float32, copy=True)
+        sample_rate = cfg.mossformer_sample_rate
+        stream_source = source
+        temporary: Path | None = None
+        with wave.open(str(source), "rb") as probe:
+            source_rate = probe.getframerate()
+            source_width = probe.getsampwidth()
+        if source_width != 2:
+            raise StageError(
+                f"denoise input must be 16-bit PCM, got {source_width * 8}-bit"
+            )
+        if source_rate != sample_rate:
+            temporary = self.ctx.path("work", "_mossformer_48k.wav")
             try:
-                cleaned = enhance_window(
-                    session,
-                    chunk,
-                    sample_rate=sample_rate,
-                    win_len=cfg.mossformer_win_len,
-                    win_inc=cfg.mossformer_win_inc,
-                    fft_len=cfg.mossformer_fft_len,
-                    num_mels=cfg.mossformer_num_mels,
+                audio.resample_wav(
+                    source,
+                    temporary,
+                    sample_rate,
+                    ffmpeg_binary=settings.audio.ffmpeg_binary,
                 )
-            except StageError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - a bad window must not kill the file
-                self.warn(f"MossFormer2 failed on window at {start / sample_rate:.1f}s: {exc}")
-                cleaned = residual
-            cleaned = cleaned[: chunk.size]
-            crossfade_add(output, cleaned, start, fade=fade)
+            except audio.AudioError:
+                samples, rate = audio.read_wav(source)
+                audio.write_wav(
+                    temporary,
+                    audio.resample_audio(samples, rate, sample_rate),
+                    sample_rate,
+                )
+            stream_source = temporary
 
-        destination = self.ctx.path("work", "enhanced_48k.wav")
-        audio.write_wav(destination, output, sample_rate)
+        try:
+            destination, windows, total_frames, sum_squares = self._stream_mossformer(
+                stream_source, destination=self.ctx.path("work", "enhanced_48k.wav"),
+                session=session, sample_rate=sample_rate, cfg=cfg,
+            )
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+        rms = math.sqrt(sum_squares / total_frames) if total_frames else 0.0
+        rms_dbfs = max(-120.0, 20.0 * math.log10(rms)) if rms > 1e-9 else -120.0
         self.metrics.update(
-            mossformer_windows=float(len(starts)),
+            mossformer_windows=float(windows),
             **session_metrics(session),
-            output_rms_dbfs=round(audio.rms_dbfs(output), 2),
+            output_rms_dbfs=round(rms_dbfs, 2),
         )
         self.log.info(
             "denoise.mossformer_done",
-            windows=len(starts),
-            seconds=round(samples.size / sample_rate, 2),
+            windows=windows,
+            seconds=round(total_frames / sample_rate, 2),
             onnx=onnx_path.name,
         )
         return destination
+
+    def _stream_mossformer(
+        self,
+        source: Path,
+        *,
+        destination: Path,
+        session: object,
+        sample_rate: int,
+        cfg: object,
+    ) -> tuple[Path, int, int, float]:
+        """Run MossFormer2 one 4 s window at a time, streaming the WAV.
+
+        The full 48 kHz waveform of a 6-hour meeting is ~4 GB in float32. This
+        loop keeps only one window plus the overlap tail of the previous one in
+        memory, and writes each finalized block straight to the output WAV, so
+        memory stays constant and the CPU cache is not thrashed by a full-file
+        buffer.
+        """
+        window = int(round(cfg.mossformer_window_s * sample_rate))
+        hop = max(1, window - int(round(cfg.mossformer_overlap_s * sample_rate)))
+        fade = max(0, window - hop)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        with wave.open(str(source), "rb") as reader, wave.open(
+            str(destination), "wb"
+        ) as writer:
+            channels = reader.getnchannels()
+            width = reader.getsampwidth()
+            rate = reader.getframerate()
+            total = reader.getnframes()
+            if width != 2:
+                raise StageError(
+                    f"denoise input must be 16-bit PCM, got {width * 8}-bit"
+                )
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(rate)
+            starts = window_starts(total, window, hop)
+            pending = np.zeros(window, dtype=np.float32)
+            pending_start = 0
+            sum_squares = 0.0
+
+            def flush(count: int) -> None:
+                nonlocal sum_squares
+                if count <= 0:
+                    return
+                block = pending[:count]
+                sum_squares += float(np.sum(np.square(block, dtype=np.float64)))
+                pcm = (np.clip(block, -1.0, 1.0) * 32767.0).astype("<i2")
+                writer.writeframes(pcm.tobytes())
+
+            for start in starts:
+                shift = start - pending_start
+                if shift > 0:
+                    flush(min(shift, max(0, total - pending_start)))
+                    if shift < window:
+                        pending[: window - shift] = pending[shift:]
+                        pending[window - shift :] = 0.0
+                    else:
+                        pending[:] = 0.0
+                    pending_start = start
+
+                reader.setpos(start)
+                raw = reader.readframes(min(window, max(0, total - start)))
+                chunk = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                if channels > 1:
+                    chunk = chunk.reshape(-1, channels).mean(axis=1)
+                valid = min(window, max(0, total - start))
+                if chunk.size < window:
+                    chunk = np.pad(chunk, (0, window - chunk.size))
+                residual = chunk.astype(np.float32, copy=True)
+                try:
+                    cleaned = enhance_window(
+                        session,
+                        chunk,
+                        sample_rate=sample_rate,
+                        win_len=cfg.mossformer_win_len,
+                        win_inc=cfg.mossformer_win_inc,
+                        fft_len=cfg.mossformer_fft_len,
+                        num_mels=cfg.mossformer_num_mels,
+                    )
+                except StageError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a bad window must not kill the file
+                    self.warn(
+                        f"MossFormer2 failed on window at {start / sample_rate:.1f}s: {exc}"
+                    )
+                    cleaned = residual
+                crossfade_add(pending, cleaned[:valid], 0, fade=fade)
+
+            flush(min(window, max(0, total - pending_start)))
+        return destination, len(starts), total, sum_squares
 
     # -- output -------------------------------------------------------------
     def _finalise(self, source: Path, *, backend: str) -> DenoiseResult:

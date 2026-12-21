@@ -92,6 +92,35 @@ def test_mossformer_writes_16k_mono_and_keeps_the_speech(monkeypatch, ingest_ctx
     assert audio.rms_dbfs(samples) > -30.0
 
 
+def test_mossformer_streams_multiple_windows(monkeypatch, ingest_ctx):
+    source = ingest_ctx.path("work", "normalized.wav")
+    samples = (0.2 * np.sin(2 * np.pi * 220 * np.arange(RATE_48K * 10) / RATE_48K)).astype(
+        np.float32
+    )
+    audio.write_wav(source, samples, RATE_48K)
+    asset = AudioAsset(
+        path=str(source),
+        sample_rate=RATE_48K,
+        channels=1,
+        duration_s=10.0,
+        codec="pcm_s16le",
+        size_bytes=source.stat().st_size,
+    )
+    ingest_ctx.save_artifact("ingest.json", IngestResult(asset=asset, source_path=str(source)))
+    session = _use_identity_model(monkeypatch, ingest_ctx)
+
+    report = DenoiseStage(ingest_ctx).run()
+
+    assert report.status is StageStatus.SUCCEEDED
+    # 10 s with a 4 s window and 3.75 s hop: windows at 0, 3.75 and 6.0 s.
+    assert session.calls == 3
+    assert report.metrics["mossformer_windows"] == 3.0
+    out, rate = audio.read_wav(ingest_ctx.load_artifact("denoise.json", DenoiseResult).asset.path)
+    assert rate == 16_000
+    assert abs(out.size / rate - 10.0) < 0.05
+    assert audio.rms_dbfs(out) > -30.0
+
+
 def test_missing_onnx_artifact_degrades_to_a_16k_asset(monkeypatch, ingest_ctx):
     ingest_ctx.settings.allow_degraded_stages = True
     monkeypatch.setattr(

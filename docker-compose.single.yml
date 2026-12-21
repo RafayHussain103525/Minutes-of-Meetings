@@ -1,0 +1,112 @@
+# Single-container test stack for the unified Qwen3-Omni-30B-A3B pipeline.
+#   docker compose -p audio-intel-omni-single -f docker-compose.single.yml up -d --build
+#
+# One container runs:
+#   - the upload dashboard (static front end served by FastAPI at /)
+#   - the FastAPI backend (port 8000, published on host 8010)
+#   - the Celery worker for the 7-stage pipeline
+#   - SQLite job database at /data/jobs.db (./data-omni-single on the host)
+#   - a local Redis broker for Celery
+# The only external dependency is the host llama-server at
+# http://host.docker.internal:11435 (Stage 6 audio_llm + Stage 7 LLM).
+name: audio-intel-omni-single
+
+services:
+  app:
+    image: audio-intelligence:omni-single
+    build:
+      context: .
+      dockerfile: Dockerfile.allinone
+    container_name: audio-intel-omni-single
+    env_file:
+      - path: .env.omni-test
+        required: false
+    environment:
+      AI_ENVIRONMENT: dev
+      AI_DEVICE: cpu
+      AI_DATA_DIR: /data
+      AI_MODEL_CACHE_DIR: /app/models
+      AI_MODELS_ROOT: /app/models
+      AI_ONNX_DIR: /app/models/onnx
+      AI_CPU_THREADS: "12"
+      OMP_NUM_THREADS: "12"
+      MKL_NUM_THREADS: "12"
+      OPENBLAS_NUM_THREADS: "12"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      AI_UI_BANNER: ${UI_BANNER:-SINGLE CONTAINER — Qwen3-Omni-30B-A3B}
+      # --- Stage 6: Qwen3-Omni-30B-A3B-Instruct via llama-server ------------
+      AI_ASR__PROVIDER: audio_llm
+      AI_ASR__AUDIO_LLM_BASE_URL: http://host.docker.internal:11435
+      AI_ASR__AUDIO_LLM_MODEL: Qwen3-Omni-30B-A3B-Instruct-Q4_K_M
+      AI_ASR__AUDIO_LLM_LANGUAGE: ur
+      AI_ASR__AUDIO_LLM_MODE: chat
+      AI_ASR__AUDIO_LLM_TEMPERATURE: "0.0"
+      AI_ASR__AUDIO_LLM_MAX_TOKENS: "512"
+      AI_ASR__AUDIO_LLM_REASONING_EFFORT: ""
+      AI_ASR__AUDIO_LLM_TIMEOUT_S: "600"
+      AI_ASR__AUDIO_LLM_MAX_CLIP_S: "30"
+      AI_ASR__AUDIO_LLM_MERGE_GAP_S: "6.0"
+      AI_ASR__AUDIO_LLM_CHUNK_TARGET_MIN_S: "18"
+      AI_ASR__AUDIO_LLM_CHUNK_TARGET_MAX_S: "26"
+      AI_ASR__AUDIO_LLM_CHUNK_SOFT_MAX_S: "28"
+      AI_ASR__AUDIO_LLM_CHUNK_HARD_MAX_S: "29.5"
+      AI_ASR__AUDIO_LLM_CHUNK_EDGE_PAD_S: "0.15"
+      AI_ASR__DOMAIN_GLOSSARY: ${DOMAIN_GLOSSARY:-}
+      AI_ASR__RUNTIME: ct2
+      AI_ASR__COMPUTE_TYPE: int8
+      AI_ASR__DEVICE: cpu
+      AI_ASR__CPU_THREADS: "12"
+      AI_ASR__NUM_WORKERS: "1"
+      AI_ASR__LOCAL_FILES_ONLY: "true"
+      AI_ASR__MODEL_DIR: /app/models/onnx/faster-whisper-large-v3-urdu-int8
+      AI_ASR__RESCUE_MODEL_DIR: /app/models/asr/faster-whisper-large-v3
+      AI_ASR__LANGUAGE_CANDIDATES: '["ur", "hi", "en"]'
+      AI_ASR__LANGUAGE: ""
+      AI_ASR__INITIAL_PROMPT_MAX_CHARS: "0"
+      AI_ASR__USE_TURN_RANGES: "false"
+      # --- Stage 2: MossFormer2_SE_48K -------------------------------------
+      AI_DENOISE__BACKEND: mossformer2_onnx
+      AI_DENOISE__ENABLE_DEMUCS: "false"
+      AI_DENOISE__DEEPFILTER_ENABLED: "false"
+      AI_DENOISE__MOSSFORMER_SAMPLE_RATE: "48000"
+      # --- Stage 3/4: pyannote + WeSpeaker ONNX + TIGER --------------------
+      AI_DIARIZATION__BACKEND: pyannote_community1
+      AI_DIARIZATION__COMMUNITY_MODEL_DIR: /app/models/diarize/pyannote-community-1
+      AI_DIARIZATION__TORCH_THREADS: "12"
+      AI_DIARIZATION__EMBEDDING_BACKEND: wespeaker_onnx
+      AI_SEPARATION__BACKEND: tiger
+      # --- Stage 7: Qwen3-Omni via llama-server OpenAI-compatible API ------
+      AI_LLM__BACKEND: openai_compat
+      AI_LLM__PROVIDER: openai_compatible
+      AI_LLM__BASE_URL: http://host.docker.internal:11435/v1
+      AI_LLM__MODEL: Qwen3-Omni-30B-A3B-Instruct-Q4_K_M
+      AI_LLM__NUM_THREAD: "12"
+      AI_LLM__NUM_CTX: "65536"
+      AI_LLM__MAX_TOKENS: "8192"
+      AI_LLM__TEMPERATURE: "0.1"
+      AI_LLM__TOP_P: "0.9"
+      AI_LLM__TIMEOUT_SECONDS: "1800"
+      AI_LLM__REQUEST_TIMEOUT_S: "1800"
+      AI_LLM__SKIP_ON_UNAVAILABLE: "false"
+      AI_LLM__MAX_RETRIES: "2"
+      AI_LLM__MINUTES_SINGLE_PASS_MAX_TOKENS: "52000"
+      AI_LLM__ROMANISATION_TURNS_PER_BATCH: "30"
+      AI_LLM__ROMANISATION_MAX_CHARS: "5000"
+      AI_LLM__MAX_CHARS_PER_CHUNK: "12000"
+      AI_LLM__OUTPUT_LANGUAGE: "auto"
+      # --- single-container storage/broker ---------------------------------
+      AI_DATABASE__URL: "sqlite+pysqlite:////data/jobs.db"
+      AI_CELERY__BROKER_URL: redis://127.0.0.1:6379/0
+      AI_CELERY__RESULT_BACKEND: redis://127.0.0.1:6379/1
+      AI_STORAGE__BACKEND: local
+    ports:
+      - "${OMNI_API_PORT:-8010}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data-omni-single:/data
+      - ${AI_MODELS_HOST:-D:/models}:/app/models:ro
+    cpus: "12"
+    mem_limit: 30g
+    restart: unless-stopped

@@ -30,7 +30,7 @@ celery_app.conf.update(
     worker_max_tasks_per_child=1,
     worker_concurrency=1,
     task_track_started=True,
-    result_expires=7 * 24 * 3600,
+    result_expires=30 * 24 * 3600,
     broker_connection_retry_on_startup=True,
     broker_transport_options={"visibility_timeout": _settings.celery.visibility_timeout_s},
     timezone="UTC",

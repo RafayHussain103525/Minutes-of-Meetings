@@ -113,6 +113,7 @@ class LLMClient:
         # read timeout turned a working CPU run into "llm_used=0" every time;
         # 900 s is the configured budget for one long JSON answer.
         timeout = max(settings.timeout_seconds, settings.request_timeout_s)
+        self._base_timeout = timeout
         self.base_url = settings.base_url.rstrip("/")
         self._client = http_client or httpx.Client(
             base_url=ipv4_base_url(self.base_url),
@@ -128,11 +129,19 @@ class LLMClient:
         seconds = self.stats["generation_s"]
         return round(self.stats["tokens"] / seconds, 2) if seconds > 0 else 0.0
 
+    def _url(self, suffix: str) -> str:
+        """Absolute URL under ``base_url`` without losing a ``/v1`` prefix."""
+        return f"{self.base_url.rstrip('/')}/{suffix.lstrip('/')}"
+
     def probe(self) -> dict[str, Any]:
         """Report precisely whether the server is up and the model is pulled."""
         requested = self.settings.model
+        if self.settings.provider == "ollama":
+            url = self._url("/api/tags")
+        else:
+            url = self._url("/models")
         try:
-            response = self._client.get("/api/tags", timeout=10.0)
+            response = self._client.get(url, timeout=10.0)
         except httpx.TransportError as exc:
             return {
                 "status": "server_unreachable",
@@ -148,10 +157,33 @@ class LLMClient:
                 "error": response.text[:200],
             }
         try:
-            available = [str(item.get("name")) for item in response.json().get("models", [])]
+            body = response.json()
+            if self.settings.provider == "ollama":
+                items = body.get("models", [])
+            else:
+                # OpenAI-compatible servers list models under "data".
+                items = body.get("data", body.get("models", []))
         except (ValueError, AttributeError):
-            return {"status": "server_error", "requested": requested, "error": "non-JSON /api/tags"}
-        found = requested in available or f"{requested}:latest" in available
+            return {"status": "server_error", "requested": requested, "error": f"non-JSON {url}"}
+        if self.settings.provider == "ollama":
+            available = [str(item.get("name")) for item in items]
+            found = requested in available or f"{requested}:latest" in available
+        else:
+            # llama-server lists one entry, e.g. "Qwen3-Omni-30B-A3B-Instruct-Q4_K_M".
+            available = [
+                str(item.get("id") or item.get("name") or "")
+                for item in items
+                if isinstance(item, dict)
+            ]
+            # llama-server reports the full GGUF path (Windows backslashes too).
+            # llama-server reports the full GGUF path (Windows backslashes too)
+            # and sometimes the ".gguf" suffix on the id.
+            found = any(
+                name == requested
+                or name.replace("\\", "/").rsplit("/", 1)[-1]
+                in (requested, f"{requested}.gguf")
+                for name in available
+            )
         return {
             "status": "ok" if found else "model_missing",
             "requested": requested,
@@ -164,7 +196,7 @@ class LLMClient:
             return False
         try:
             self._client.post(
-                "/api/generate",
+                self._url("/api/generate"),
                 json={"model": self.settings.model, "keep_alive": 0},
                 timeout=60.0,
             )
@@ -232,6 +264,20 @@ class LLMClient:
             self.stats["tokens"] += float(tokens)
         if isinstance(duration_ns, (int, float)) and duration_ns:
             self.stats["generation_s"] += float(duration_ns) / 1e9
+            return
+        # OpenAI-compatible servers (llama-server): usage + timings.
+        timings = data.get("timings")
+        if isinstance(timings, dict):
+            predicted = timings.get("predicted_n")
+            ms = timings.get("predicted_ms")
+            if isinstance(predicted, (int, float)):
+                self.stats["tokens"] += float(predicted)
+            if isinstance(ms, (int, float)) and ms:
+                self.stats["generation_s"] += float(ms) / 1000.0
+                return
+        usage = data.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), (int, float)):
+            self.stats["tokens"] += float(usage["completion_tokens"])
 
     # -- transport ----------------------------------------------------------
     def _payload(
@@ -255,7 +301,7 @@ class LLMClient:
             return {
                 "model": self.settings.model,
                 "messages": messages,
-                "stream": False,
+                "stream": True,
                 "think": want_think,
                 "format": schema_json,
                 "options": {
@@ -273,47 +319,159 @@ class LLMClient:
             "temperature": self.settings.temperature,
             "top_p": self.settings.top_p,
             "max_tokens": self.settings.max_tokens,
-            "stream": False,
+            # Streaming makes the HTTP read timeout an idle timeout between
+            # tokens instead of a hard cap on the whole answer. A 6-hour
+            # meeting's minutes can generate for hours at 4 tok/s without
+            # being cancelled mid-JSON.
+            "stream": True,
         }
         mode = self.settings.structured_output_mode
         if mode == "json_schema":
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema.__name__,
-                    "schema": schema_json,
-                    "strict": True,
-                },
+            json_schema: dict[str, Any] = {
+                "name": schema.__name__,
+                "schema": schema_json,
             }
+            # vLLM accepts strict; llama-server's converter does not need it.
+            if self.settings.provider != "openai_compatible":
+                json_schema["strict"] = True
+            payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
         elif mode == "json_object":
             payload["response_format"] = {"type": "json_object"}
         else:  # vLLM's legacy guided decoding extension
             payload["guided_json"] = schema_json
         return payload
 
+    def _request_timeout(self, payload: dict[str, Any]) -> httpx.Timeout:
+        """Idle timeout sized for prompt prefill, not for total generation.
+
+        With streaming, the read timeout only has to cover the wait before the
+        next chunk arrives. The first chunk arrives after the prompt is
+        prefilled: measured ~44 tok/s on this host, so assume a slow 80
+        characters/s floor plus a margin. Once tokens flow, each one resets
+        the clock, so generation length has no hard cap.
+        """
+        prompt_chars = sum(
+            len(str(message.get("content") or ""))
+            for message in payload.get("messages", [])
+        )
+        prefill = prompt_chars / 80.0 if prompt_chars else 0.0
+        read = max(float(self._base_timeout), prefill + 300.0)
+        return httpx.Timeout(read, connect=10.0, write=60.0, pool=10.0)
+
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         path = "/api/chat" if self.settings.provider == "ollama" else "/chat/completions"
+        url = self._url(path)
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key is not None:
             headers["Authorization"] = f"Bearer {self.settings.api_key.get_secret_value()}"
+        timeout = self._request_timeout(payload)
         try:
-            response = self._client.post(path, json=payload, headers=headers)
+            with self._client.stream(
+                "POST", url, json=payload, headers=headers, timeout=timeout
+            ) as response:
+                if response.status_code >= 400:
+                    body = self._read_body(response)
+                    if response.status_code >= 500:
+                        raise LLMUnavailableError(
+                            f"local LLM returned {response.status_code}: {body[:300]}"
+                        )
+                    raise LLMError(
+                        f"local LLM rejected the request ({response.status_code}): "
+                        f"{body[:500]}"
+                    )
+                content_type = response.headers.get("content-type", "").lower()
+                if "text/event-stream" in content_type:
+                    return self._read_sse(response.iter_lines())
+                if self.settings.provider == "ollama" and "ndjson" in content_type:
+                    return self._read_ndjson(response.iter_lines())
+                body = self._read_body(response)
+                if body.lstrip().startswith("data:"):
+                    return self._read_sse(body.splitlines())
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError as exc:
+                    raise LLMError("local LLM returned non-JSON body") from exc
         except httpx.TransportError as exc:
             raise LLMUnavailableError(
                 f"cannot reach local LLM at {self.settings.base_url}: {exc}"
             ) from exc
-        if response.status_code >= 500:
-            raise LLMUnavailableError(
-                f"local LLM returned {response.status_code}: {response.text[:300]}"
-            )
-        if response.status_code >= 400:
-            raise LLMError(
-                f"local LLM rejected the request ({response.status_code}): {response.text[:500]}"
-            )
-        try:
-            return response.json()
-        except json.JSONDecodeError as exc:
-            raise LLMError("local LLM returned non-JSON body") from exc
+
+    @staticmethod
+    def _read_body(response: httpx.Response) -> str:
+        raw = response.read()
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+    @staticmethod
+    def _merge_stream_stats(target: dict[str, Any], chunk: dict[str, Any]) -> None:
+        for key in ("timings", "usage", "eval_count", "eval_duration"):
+            if chunk.get(key) not in (None, {}, []):
+                target[key] = chunk[key]
+
+    def _read_sse(self, lines: Any) -> dict[str, Any]:
+        """Accumulate OpenAI-style server-sent events into one completion."""
+        parts: list[str] = []
+        stats: dict[str, Any] = {}
+        for raw_line in lines:
+            if isinstance(raw_line, bytes):
+                raw_line = raw_line.decode("utf-8", errors="replace")
+            line = str(raw_line).strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            self._merge_stream_stats(stats, chunk)
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0] or {}
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if piece is None:
+                piece = (choice.get("message") or {}).get("content")
+            if isinstance(piece, list):
+                piece = "".join(
+                    str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                    for part in piece
+                )
+            if piece:
+                parts.append(str(piece))
+        data: dict[str, Any] = {"choices": [{"message": {"content": "".join(parts)}}]}
+        data.update(stats)
+        return data
+
+    def _read_ndjson(self, lines: Any) -> dict[str, Any]:
+        """Accumulate Ollama's line-delimited JSON stream into one answer."""
+        parts: list[str] = []
+        stats: dict[str, Any] = {}
+        for raw_line in lines:
+            if isinstance(raw_line, bytes):
+                raw_line = raw_line.decode("utf-8", errors="replace")
+            line = str(raw_line).strip()
+            if not line:
+                continue
+            try:
+                chunk = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            message = chunk.get("message") or {}
+            piece = message.get("content")
+            if piece:
+                parts.append(str(piece))
+            for key in ("eval_count", "eval_duration"):
+                if chunk.get(key) is not None:
+                    stats[key] = chunk[key]
+        data: dict[str, Any] = {"message": {"content": "".join(parts)}}
+        data.update(stats)
+        return data
 
     def _content(self, data: dict[str, Any]) -> str:
         if self.settings.provider == "ollama":

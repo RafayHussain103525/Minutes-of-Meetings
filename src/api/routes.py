@@ -87,7 +87,7 @@ async def download_to_file(
             with destination.open("wb") as stream:
                 async for chunk in response.aiter_bytes(1024 * 1024):
                     written += len(chunk)
-                    if written > limit:
+                    if limit > 0 and written > limit:
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                             detail=f"recording exceeds the configured limit",
@@ -165,7 +165,7 @@ async def create_job(
         with destination.open("wb") as stream:
             while chunk := await file.read(settings.api.upload_chunk_bytes):
                 written += len(chunk)
-                if written > limit:
+                if limit > 0 and written > limit:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                         detail=f"upload exceeds {settings.api.max_upload_mb} MB",

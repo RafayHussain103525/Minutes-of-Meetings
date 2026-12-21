@@ -52,8 +52,14 @@ class ProbeInfo:
     size_bytes: int
 
 
-def run_command(command: Sequence[str], *, timeout: float = 3600.0) -> subprocess.CompletedProcess[str]:
-    """Run an external command; raise :class:`FFmpegError` with stderr context."""
+def run_command(
+    command: Sequence[str], *, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run an external command; raise :class:`FFmpegError` with stderr context.
+
+    ``timeout=None`` (the default) lets a multi-hour recording finish its
+    FFmpeg pass instead of failing on a fixed wall-clock cap.
+    """
     log.debug("exec", command=" ".join(command[:12]))
     try:
         completed = subprocess.run(
@@ -299,16 +305,22 @@ def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
 
 
 def write_wav(path: str | Path, samples: np.ndarray, sample_rate: int) -> Path:
-    """Write float samples as mono PCM16, clipping instead of wrapping."""
+    """Write float samples as mono PCM16, clipping instead of wrapping.
+
+    Blocks are converted in chunks so a 6-hour speaker canvas does not need
+    three extra full-length copies in RAM before it reaches the disk.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    clipped = np.clip(np.asarray(samples, dtype=np.float32).reshape(-1), -1.0, 1.0)
-    pcm = (clipped * 32767.0).astype("<i2")
+    flat = np.asarray(samples, dtype=np.float32).reshape(-1)
+    block_size = 1 << 20
     with wave.open(str(path), "wb") as handle:
         handle.setnchannels(1)
         handle.setsampwidth(2)
         handle.setframerate(int(sample_rate))
-        handle.writeframes(pcm.tobytes())
+        for offset in range(0, flat.size, block_size):
+            block = np.clip(flat[offset : offset + block_size], -1.0, 1.0)
+            handle.writeframes((block * 32767.0).astype("<i2").tobytes())
     return path
 
 
