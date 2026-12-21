@@ -8,7 +8,7 @@ merge tracks back into a single chronological dialogue.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +24,7 @@ from src.utils import audio
 def overlay_clips(
     duration_s: float,
     sample_rate: int,
-    clips: Sequence[tuple[np.ndarray, float]],
+    clips: Iterable[tuple[np.ndarray, float]],
 ) -> np.ndarray:
     """Sum clips onto a silence canvas at their absolute start offsets."""
     total = max(1, int(round(duration_s * sample_rate)))
@@ -55,21 +55,29 @@ class AssembleStage(BaseStage):
         if duration <= 0:
             raise StageError("cannot assemble tracks for a zero-length meeting")
 
-        by_speaker: dict[str, list[tuple[np.ndarray, float]]] = defaultdict(list)
+        by_speaker: dict[str, list] = defaultdict(list)
         speech_seconds: dict[str, float] = defaultdict(float)
         for clip in separation.clips:
-            samples, clip_rate = audio.read_wav(clip.path)
-            samples = audio.resample_audio(samples, clip_rate, sample_rate)
-            by_speaker[clip.speaker_id].append((samples, clip.start))
+            by_speaker[clip.speaker_id].append(clip)
             speech_seconds[clip.speaker_id] += clip.duration_s
 
         if not by_speaker:
             raise StageError("separation produced no clips to assemble")
 
+        def _clip_stream(clips: Sequence) -> Iterable[tuple[np.ndarray, float]]:
+            """Read one clip at a time: a 6-hour meeting has thousands of them."""
+            for clip in clips:
+                samples, clip_rate = audio.read_wav(clip.path)
+                if clip_rate != sample_rate:
+                    samples = audio.resample_audio(samples, clip_rate, sample_rate)
+                yield samples, clip.start
+
         tracks: list[AudioTrack] = []
         tracks_dir = self.ctx.path("tracks")
         for speaker_id in sorted(by_speaker):
-            canvas = overlay_clips(duration, sample_rate, by_speaker[speaker_id])
+            canvas = overlay_clips(
+                duration, sample_rate, _clip_stream(by_speaker[speaker_id])
+            )
             path = tracks_dir / f"{speaker_id}.wav"
             audio.write_wav(path, canvas, sample_rate)
             tracks.append(

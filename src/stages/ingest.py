@@ -42,10 +42,11 @@ class IngestStage(BaseStage):
             raise StageError(f"no audio stream in {source.name}")
         if info.duration_s <= 0:
             raise StageError(f"zero-length audio stream in {source.name}")
-        if info.duration_s > settings.audio.max_input_duration_s:
+        limit_s = settings.audio.max_input_duration_s
+        if limit_s > 0 and info.duration_s > limit_s:
             raise StageError(
                 f"input is {info.duration_s / 3600:.1f}h, limit is "
-                f"{settings.audio.max_input_duration_s / 3600:.1f}h"
+                f"{limit_s / 3600:.1f}h"
             )
 
         self.metrics.update(

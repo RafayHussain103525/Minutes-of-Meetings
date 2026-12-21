@@ -269,6 +269,35 @@ def test_openai_compatible_payload_and_endpoint():
     assert payload["max_tokens"] == LLMSettings().max_tokens
 
 
+def test_openai_compatible_streams_sse_completion():
+    from src.schemas.mom import MinutesOfMeeting
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
+        chunks = [
+            {"choices": [{"delta": {"content": '{"title": "t", '}}]},
+            {
+                "choices": [{"delta": {"content": '"executive_summary": "s"}'}}],
+                "timings": {"predicted_n": 20, "predicted_ms": 4_000},
+            },
+        ]
+        body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        body += "data: [DONE]\n\n"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body.encode("utf-8"),
+        )
+
+    client = _openai_client(handler)
+    mom = client.chat_json("system", "user", MinutesOfMeeting)
+    assert mom.title == "t"
+    assert mom.executive_summary == "s"
+    assert client.stats["tokens"] == 20.0
+    assert client.stats["generation_s"] == 4.0
+
+
 def test_openai_compatible_probe_reads_models_list():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/models"
@@ -351,6 +380,15 @@ def test_minutes_single_pass_threshold_setting_exists():
     assert LLMSettings(backend="openai_compat").backend == "openai_compat"
     assert ASRSettings().domain_glossary == ""
     assert estimate_tokens("abcd" * 100) == 100
+
+
+def test_no_default_meeting_length_or_upload_cap():
+    settings = Settings()
+    assert settings.audio.max_input_duration_s == 0.0
+    assert settings.api.max_upload_mb == 0
+    assert settings.celery.visibility_timeout_s >= 7 * 24 * 3600
+    assert settings.llm.romanisation_max_chars > 0
+    assert settings.llm.romanisation_turns_per_batch > 0
 
 
 # --- dashboard banner -------------------------------------------------------

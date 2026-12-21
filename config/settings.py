@@ -49,7 +49,8 @@ class AudioSettings(_Section):
     loudness_range_lu: float = 11.0
     ffmpeg_binary: str = "ffmpeg"
     ffprobe_binary: str = "ffprobe"
-    max_input_duration_s: float = 4 * 3600
+    # 0 = no input duration limit (meetings of any length are accepted).
+    max_input_duration_s: float = 0.0
     allowed_suffixes: tuple[str, ...] = (
         ".wav",
         ".mp3",
@@ -148,7 +149,7 @@ class DiarizationSettings(_Section):
     # separates different voices at roughly 0.25-0.35 cosine similarity, so it
     # still splits real speakers while stopping the noise-driven over-split.
     fallback_cluster_threshold: float = 0.50
-    fallback_max_speakers: int = 6
+    fallback_max_speakers: int = 20
     # Any cluster with less total speech than this is background noise, not a
     # participant: it is absorbed into the nearest cluster by centroid cosine.
     fallback_merge_min_speech_s: float = 3.5
@@ -373,7 +374,13 @@ class LLMSettings(_Section):
     # Turns per Stage 7 pass-1 call (0 = only the character budget applies).
     # A 2-hour meeting is ~1,000 turns: ~30 turns per call keeps every JSON
     # answer short enough not to truncate.
-    romanisation_turns_per_batch: int = 0
+    romanisation_turns_per_batch: int = 30
+    # Characters of dialogue per pass-1 romanisation call. Separate from
+    # max_chars_per_chunk (used for minutes digests) because pass 1 echoes the
+    # full text back in JSON: a 6-hour meeting would otherwise ask for an
+    # answer larger than max_tokens and truncate. 0 falls back to
+    # max_chars_per_chunk.
+    romanisation_max_chars: int = 5_000
     # Single-pass minutes while the estimated prompt fits this many tokens
     # (0 = old behaviour: single pass up to max_chars_per_chunk * 3 chars).
     # With a 65K context (Qwen3-Omni) a 1-2 hour transcript (~20K-35K tokens)
@@ -392,7 +399,8 @@ class LLMSettings(_Section):
 class APISettings(_Section):
     host: str = "0.0.0.0"
     port: int = 8000
-    max_upload_mb: int = 2_048
+    # 0 = no upload size limit (a 6-hour video is routinely several GB).
+    max_upload_mb: int = 0
     upload_chunk_bytes: int = 4 * 1024 * 1024
 
 
@@ -401,7 +409,9 @@ class CelerySettings(_Section):
     result_backend: str = "redis://localhost:6379/1"
     queue: str = "gpu"
     task_max_retries: int = 2
-    visibility_timeout_s: int = 24 * 3600
+    # Long meetings run for many hours on CPU; keep the Redis lease well above
+    # the worst-case pipeline time so a running job is never re-delivered.
+    visibility_timeout_s: int = 30 * 24 * 3600
 
 
 class DatabaseSettings(_Section):

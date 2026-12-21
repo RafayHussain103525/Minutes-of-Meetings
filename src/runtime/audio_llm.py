@@ -339,19 +339,41 @@ class AudioLLMTranscriber:
     def transcribe(self, clip_path: str | Path) -> str:
         clip_path = Path(clip_path)
         started = time.perf_counter()
-        try:
-            if self.mode == "chat":
-                response = self._post_chat(clip_path)
-            else:
-                response = self._post_transcriptions(clip_path)
-        except httpx.TransportError as exc:
+        last_error: AudioLLMError | None = None
+        response: httpx.Response | None = None
+        # A 6-hour meeting is hundreds of clips: one transient server hiccup
+        # must not fail the whole transcription stage after hours of work.
+        for attempt in range(2):
+            try:
+                if self.mode == "chat":
+                    response = self._post_chat(clip_path)
+                else:
+                    response = self._post_transcriptions(clip_path)
+            except httpx.TransportError as exc:
+                last_error = AudioLLMError(
+                    f"audio model {self.model} unreachable at {self.base_url}: {exc}"
+                )
+                if attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                raise last_error from exc
+            if response.status_code >= 500:
+                last_error = AudioLLMError(
+                    f"audio model {self.model} returned {response.status_code}: "
+                    f"{response.text[:300]!r}"
+                )
+                if attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                raise last_error
+            break
+        if response is None or response.status_code >= 400:
+            if last_error is not None:
+                raise last_error
+            code = response.status_code if response is not None else "no response"
+            text = response.text[:300] if response is not None else ""
             raise AudioLLMError(
-                f"audio model {self.model} unreachable at {self.base_url}: {exc}"
-            ) from exc
-        if response.status_code >= 400:
-            raise AudioLLMError(
-                f"audio model {self.model} returned {response.status_code}: "
-                f"{response.text[:300]!r}"
+                f"audio model {self.model} returned {code}: {text!r}"
             )
         self.stats["clips"] += 1.0
         self.stats["wall_s"] += time.perf_counter() - started

@@ -113,6 +113,7 @@ class LLMClient:
         # read timeout turned a working CPU run into "llm_used=0" every time;
         # 900 s is the configured budget for one long JSON answer.
         timeout = max(settings.timeout_seconds, settings.request_timeout_s)
+        self._base_timeout = timeout
         self.base_url = settings.base_url.rstrip("/")
         self._client = http_client or httpx.Client(
             base_url=ipv4_base_url(self.base_url),
@@ -300,7 +301,7 @@ class LLMClient:
             return {
                 "model": self.settings.model,
                 "messages": messages,
-                "stream": False,
+                "stream": True,
                 "think": want_think,
                 "format": schema_json,
                 "options": {
@@ -318,7 +319,11 @@ class LLMClient:
             "temperature": self.settings.temperature,
             "top_p": self.settings.top_p,
             "max_tokens": self.settings.max_tokens,
-            "stream": False,
+            # Streaming makes the HTTP read timeout an idle timeout between
+            # tokens instead of a hard cap on the whole answer. A 6-hour
+            # meeting's minutes can generate for hours at 4 tok/s without
+            # being cancelled mid-JSON.
+            "stream": True,
         }
         mode = self.settings.structured_output_mode
         if mode == "json_schema":
@@ -336,30 +341,137 @@ class LLMClient:
             payload["guided_json"] = schema_json
         return payload
 
+    def _request_timeout(self, payload: dict[str, Any]) -> httpx.Timeout:
+        """Idle timeout sized for prompt prefill, not for total generation.
+
+        With streaming, the read timeout only has to cover the wait before the
+        next chunk arrives. The first chunk arrives after the prompt is
+        prefilled: measured ~44 tok/s on this host, so assume a slow 80
+        characters/s floor plus a margin. Once tokens flow, each one resets
+        the clock, so generation length has no hard cap.
+        """
+        prompt_chars = sum(
+            len(str(message.get("content") or ""))
+            for message in payload.get("messages", [])
+        )
+        prefill = prompt_chars / 80.0 if prompt_chars else 0.0
+        read = max(float(self._base_timeout), prefill + 300.0)
+        return httpx.Timeout(read, connect=10.0, write=60.0, pool=10.0)
+
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         path = "/api/chat" if self.settings.provider == "ollama" else "/chat/completions"
         url = self._url(path)
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key is not None:
             headers["Authorization"] = f"Bearer {self.settings.api_key.get_secret_value()}"
+        timeout = self._request_timeout(payload)
         try:
-            response = self._client.post(url, json=payload, headers=headers)
+            with self._client.stream(
+                "POST", url, json=payload, headers=headers, timeout=timeout
+            ) as response:
+                if response.status_code >= 400:
+                    body = self._read_body(response)
+                    if response.status_code >= 500:
+                        raise LLMUnavailableError(
+                            f"local LLM returned {response.status_code}: {body[:300]}"
+                        )
+                    raise LLMError(
+                        f"local LLM rejected the request ({response.status_code}): "
+                        f"{body[:500]}"
+                    )
+                content_type = response.headers.get("content-type", "").lower()
+                if "text/event-stream" in content_type:
+                    return self._read_sse(response.iter_lines())
+                if self.settings.provider == "ollama" and "ndjson" in content_type:
+                    return self._read_ndjson(response.iter_lines())
+                body = self._read_body(response)
+                if body.lstrip().startswith("data:"):
+                    return self._read_sse(body.splitlines())
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError as exc:
+                    raise LLMError("local LLM returned non-JSON body") from exc
         except httpx.TransportError as exc:
             raise LLMUnavailableError(
                 f"cannot reach local LLM at {self.settings.base_url}: {exc}"
             ) from exc
-        if response.status_code >= 500:
-            raise LLMUnavailableError(
-                f"local LLM returned {response.status_code}: {response.text[:300]}"
-            )
-        if response.status_code >= 400:
-            raise LLMError(
-                f"local LLM rejected the request ({response.status_code}): {response.text[:500]}"
-            )
-        try:
-            return response.json()
-        except json.JSONDecodeError as exc:
-            raise LLMError("local LLM returned non-JSON body") from exc
+
+    @staticmethod
+    def _read_body(response: httpx.Response) -> str:
+        raw = response.read()
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+    @staticmethod
+    def _merge_stream_stats(target: dict[str, Any], chunk: dict[str, Any]) -> None:
+        for key in ("timings", "usage", "eval_count", "eval_duration"):
+            if chunk.get(key) not in (None, {}, []):
+                target[key] = chunk[key]
+
+    def _read_sse(self, lines: Any) -> dict[str, Any]:
+        """Accumulate OpenAI-style server-sent events into one completion."""
+        parts: list[str] = []
+        stats: dict[str, Any] = {}
+        for raw_line in lines:
+            if isinstance(raw_line, bytes):
+                raw_line = raw_line.decode("utf-8", errors="replace")
+            line = str(raw_line).strip()
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            self._merge_stream_stats(stats, chunk)
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0] or {}
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if piece is None:
+                piece = (choice.get("message") or {}).get("content")
+            if isinstance(piece, list):
+                piece = "".join(
+                    str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                    for part in piece
+                )
+            if piece:
+                parts.append(str(piece))
+        data: dict[str, Any] = {"choices": [{"message": {"content": "".join(parts)}}]}
+        data.update(stats)
+        return data
+
+    def _read_ndjson(self, lines: Any) -> dict[str, Any]:
+        """Accumulate Ollama's line-delimited JSON stream into one answer."""
+        parts: list[str] = []
+        stats: dict[str, Any] = {}
+        for raw_line in lines:
+            if isinstance(raw_line, bytes):
+                raw_line = raw_line.decode("utf-8", errors="replace")
+            line = str(raw_line).strip()
+            if not line:
+                continue
+            try:
+                chunk = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            message = chunk.get("message") or {}
+            piece = message.get("content")
+            if piece:
+                parts.append(str(piece))
+            for key in ("eval_count", "eval_duration"):
+                if chunk.get(key) is not None:
+                    stats[key] = chunk[key]
+        data: dict[str, Any] = {"message": {"content": "".join(parts)}}
+        data.update(stats)
+        return data
 
     def _content(self, data: dict[str, Any]) -> str:
         if self.settings.provider == "ollama":

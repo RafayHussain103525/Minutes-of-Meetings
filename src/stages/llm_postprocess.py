@@ -342,27 +342,64 @@ class LLMPostprocessStage(BaseStage):
     ) -> list[DialogueTurn]:
         cfg = self.ctx.settings.llm
         romanised: dict[str, str] = {}
+        budget = cfg.romanisation_max_chars or cfg.max_chars_per_chunk
+        if cfg.max_tokens > 0:
+            # Pass 1 echoes the full text back inside JSON: keep the expected
+            # answer below ~65% of max_tokens so a long chunk never truncates
+            # and turns into an endless schema-reminder retry.
+            token_cap = max(600, int(cfg.max_tokens * 0.65 / 0.7))
+            budget = min(budget, token_cap) if budget > 0 else token_cap
         chunks = chunk_turns(
             turns,
-            cfg.max_chars_per_chunk,
+            budget,
             max_turns=cfg.romanisation_turns_per_batch,
         )
-        for index, chunk in enumerate(chunks, start=1):
+        failed_turns = 0
+
+        def process(chunk: Sequence[DialogueTurn]) -> None:
+            nonlocal failed_turns
+            if not chunk:
+                return
             # Pass 1 must not think: Qwen3's reasoning trace turns a strict
             # JSON answer into minutes of tokens at CPU speed.
-            block = client.chat_json(
-                self._romanisation_system(glossary),
-                build_romanisation_prompt(chunk, glossary),
-                RomanisedBlock,
-                think=False,
-            )
+            try:
+                block = client.chat_json(
+                    self._romanisation_system(glossary),
+                    build_romanisation_prompt(chunk, glossary),
+                    RomanisedBlock,
+                    think=False,
+                )
+            except LLMUnavailableError:
+                raise
+            except LLMError as exc:
+                if len(chunk) > 1:
+                    # One hard batch must not discard the whole multi-hour
+                    # romanisation pass: split it and retry the halves.
+                    self.log.warning(
+                        "llm.romanisation_split",
+                        turns=len(chunk),
+                        error=str(exc),
+                    )
+                    middle = len(chunk) // 2
+                    process(chunk[:middle])
+                    process(chunk[middle:])
+                    return
+                failed_turns += 1
+                self.warn(
+                    f"turn {chunk[0].turn_id} could not be romanised by the model "
+                    f"({exc}); native text preserved"
+                )
+                return
             for item in block.turns:
                 romanised[item.turn_id] = item.text_roman.strip()
+
+        for index, chunk in enumerate(chunks, start=1):
+            process(chunk)
             self.log.info(
                 "llm.romanised",
                 chunk=index,
                 chunks=len(chunks),
-                turns=len(block.turns),
+                turns=len(chunk),
             )
         missing = [turn.turn_id for turn in turns if not romanised.get(turn.turn_id)]
         if missing:
@@ -370,6 +407,8 @@ class LLMPostprocessStage(BaseStage):
                 f"{len(missing)} turn(s) were not romanised by the model; native text preserved"
             )
         self.metrics["romanisation_chunks"] = float(len(chunks))
+        if failed_turns:
+            self.metrics["romanisation_failed_turns"] = float(failed_turns)
         return [
             turn.model_copy(
                 update={
@@ -409,10 +448,13 @@ class LLMPostprocessStage(BaseStage):
         )
         prompt_tokens = estimate_tokens(text)
         self.metrics["minutes_input_tokens_est"] = float(prompt_tokens)
+        limit = self._single_pass_limit(cfg)
         if cfg.minutes_single_pass_max_tokens > 0:
-            single_pass = prompt_tokens <= cfg.minutes_single_pass_max_tokens
+            single_pass = limit <= 0 or prompt_tokens <= limit
         else:
-            single_pass = len(text) <= cfg.max_chars_per_chunk * 3
+            single_pass = len(text) <= cfg.max_chars_per_chunk * 3 and (
+                limit <= 0 or prompt_tokens <= limit
+            )
         if single_pass:
             self.metrics["minutes_single_pass"] = 1.0
             mom = client.chat_json(
@@ -425,14 +467,8 @@ class LLMPostprocessStage(BaseStage):
 
         self.metrics["minutes_single_pass"] = 0.0
         digests = self._digest(client, turns)
-        condensed = "\n\n".join(
-            f"Chunk {index}: {digest.summary}\n"
-            f"Decisions: {digest.decisions}\n"
-            f"Actions: {digest.action_items}\n"
-            f"Figures: {digest.figures}\n"
-            f"Open questions: {digest.open_questions}"
-            for index, digest in enumerate(digests, start=1)
-        )
+        digests = self._reduce_digests(client, digests, limit)
+        condensed = self._format_digests(digests)
         self.metrics["digest_chunks"] = float(len(digests))
         mom = client.chat_json(
             self._minutes_system(glossary),
@@ -446,6 +482,79 @@ class LLMPostprocessStage(BaseStage):
             think=cfg.minutes_think,
         )
         return _with_language_note(mom, profile)
+
+    @staticmethod
+    def _single_pass_limit(cfg: Any) -> int:
+        """Token budget for one minutes call, bounded by the context window."""
+        context_limit = 0
+        if getattr(cfg, "num_ctx", 0) > 0:
+            context_limit = max(512, cfg.num_ctx - cfg.max_tokens - 2_048)
+        if cfg.minutes_single_pass_max_tokens > 0:
+            limit = cfg.minutes_single_pass_max_tokens
+            return min(limit, context_limit) if context_limit else limit
+        return context_limit
+
+    @staticmethod
+    def _format_digests(digests: Sequence[DialogueDigest]) -> str:
+        return "\n\n".join(
+            f"Chunk {index}: {digest.summary}\n"
+            f"Decisions: {digest.decisions}\n"
+            f"Actions: {digest.action_items}\n"
+            f"Figures: {digest.figures}\n"
+            f"Open questions: {digest.open_questions}"
+            for index, digest in enumerate(digests, start=1)
+        )
+
+    def _reduce_digests(
+        self, client: LLMClient, digests: list[DialogueDigest], limit: int
+    ) -> list[DialogueDigest]:
+        """Merge digests in batches until they fit one minutes prompt.
+
+        A 6-hour meeting produces dozens of chunk digests, which already fit;
+        a multi-day recording keeps reducing in rounds instead of overflowing
+        the context window or silently dropping later chunks.
+        """
+        cfg = self.ctx.settings.llm
+        if limit <= 0 or len(digests) <= 1:
+            return digests
+        rounds = 0
+        chunk_chars = max(2_000, cfg.max_chars_per_chunk)
+        while len(digests) > 1 and estimate_tokens(self._format_digests(digests)) > limit:
+            groups: list[list[DialogueDigest]] = []
+            current: list[DialogueDigest] = []
+            size = 0
+            for digest in digests:
+                cost = len(digest.model_dump_json())
+                if current and size + cost > chunk_chars:
+                    groups.append(current)
+                    current = []
+                    size = 0
+                current.append(digest)
+                size += cost
+            if current:
+                groups.append(current)
+            if len(groups) >= len(digests):
+                break
+            merged: list[DialogueDigest] = []
+            for index, group in enumerate(groups, start=1):
+                if len(group) == 1:
+                    merged.append(group[0])
+                    continue
+                merged.append(
+                    client.chat_json(
+                        DIGEST_SYSTEM,
+                        build_digest_prompt(
+                            self._format_digests(group), index, len(groups)
+                        ),
+                        DialogueDigest,
+                        think=False,
+                    )
+                )
+            digests = merged
+            rounds += 1
+        if rounds:
+            self.metrics["digest_reduce_rounds"] = float(rounds)
+        return digests
 
     def _digest(
         self, client: LLMClient, turns: Sequence[DialogueTurn]
