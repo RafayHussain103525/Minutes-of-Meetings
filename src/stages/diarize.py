@@ -375,6 +375,142 @@ def merge_small_clusters(
     return final, [(source, final_of_original[target]) for source, target in merges]
 
 
+def merge_pyannote_speakers(
+    turns: Sequence[DiarizationTurn],
+    voiceprints: Sequence[Voiceprint],
+    cfg: DiarizationSettings,
+) -> tuple[list[DiarizationTurn], list[Voiceprint], list[dict[str, object]], list[str]]:
+    """Absorb tiny or incoherent pyannote clusters into their nearest voice.
+
+    Pure helper (no model weights) so the merge policy is unit tested. Every
+    absorbed speaker is returned in ``suppressed`` and every skipped candidate
+    in ``skipped``; nothing is dropped silently. ``max_speakers`` is enforced
+    last by merging the least coherent speaker until the bound holds.
+    """
+    merged_turns = list(turns)
+    vp_map = {vp.speaker_id: vp for vp in voiceprints}
+    speech_s: dict[str, float] = defaultdict(float)
+    for turn in merged_turns:
+        speech_s[turn.speaker_id] += turn.duration_s
+    active = {speaker_id for speaker_id, total in speech_s.items() if total > 0}
+    suppressed: list[dict[str, object]] = []
+    skipped: list[str] = []
+
+    def nearest(source: str) -> tuple[str | None, float | None]:
+        candidates = [target for target in active if target != source]
+        if not candidates:
+            return None, None
+        if source in vp_map:
+            source_vp = vp_map[source]
+            scored = [
+                (cosine(source_vp.embedding, vp_map[target].embedding), target)
+                for target in candidates
+                if target in vp_map
+            ]
+            if scored:
+                similarity, target = max(scored)
+                return target, round(float(similarity), 4)
+        # No embedding for the source (tiny cluster): nearest in time.
+        source_turns = [turn for turn in merged_turns if turn.speaker_id == source]
+        best: tuple[float, str] | None = None
+        for target in candidates:
+            target_turns = [turn for turn in merged_turns if turn.speaker_id == target]
+            distance = min(
+                abs(a.start - b.end)
+                if a.start >= b.end
+                else abs(b.start - a.end)
+                for a in source_turns
+                for b in target_turns
+            )
+            if best is None or distance < best[0]:
+                best = (distance, target)
+        return (best[1], None) if best else (None, None)
+
+    def absorb(source: str, target: str, reason: str, similarity: float | None) -> None:
+        nonlocal merged_turns
+        source_vp = vp_map.get(source)
+        speech = speech_s.get(source, 0.0)
+        merged_turns = [
+            turn.model_copy(update={"speaker_id": target})
+            if turn.speaker_id == source
+            else turn
+            for turn in merged_turns
+        ]
+        speech_s[target] = speech_s.get(target, 0.0) + speech
+        active.discard(source)
+        vp_map.pop(source, None)
+        suppressed.append(
+            {
+                "speaker_id": source,
+                "merged_into": target,
+                "reason": reason,
+                "speech_s": round(speech, 2),
+                "cohesion": source_vp.cohesion if source_vp else None,
+                "similarity": similarity,
+            }
+        )
+
+    # 1. Tiny clusters (cough, door slam, one hallucinated turn). Keep at least
+    # one speaker: if every cluster is tiny, do not collapse the meeting.
+    while len(active) > 1:
+        tiny = [
+            speaker_id
+            for speaker_id in active
+            if speech_s[speaker_id] < cfg.pyannote_merge_min_speech_s
+        ]
+        if not tiny or len(tiny) == len(active):
+            break
+        source = min(tiny, key=lambda speaker_id: speech_s[speaker_id])
+        target, similarity = nearest(source)
+        if target is None:
+            break
+        absorb(source, target, "tiny", similarity)
+
+    # 2. Low-cohesion clusters: merge only when a close-enough voice exists.
+    attempted: set[str] = set()
+    while len(active) > 1:
+        low = [
+            speaker_id
+            for speaker_id in active
+            if speaker_id not in attempted
+            and speaker_id in vp_map
+            and vp_map[speaker_id].cohesion is not None
+            and vp_map[speaker_id].cohesion < cfg.pyannote_merge_min_cohesion
+        ]
+        if not low:
+            break
+        source = min(low, key=lambda speaker_id: vp_map[speaker_id].cohesion or 0.0)
+        target, similarity = nearest(source)
+        if target is None:
+            break
+        if similarity is None or similarity < cfg.pyannote_merge_min_similarity:
+            attempted.add(source)
+            note = (
+                f"{source} cohesion is {vp_map[source].cohesion:.2f} but its nearest "
+                f"voice {target} is only {similarity:.2f} similar (< "
+                f"{cfg.pyannote_merge_min_similarity:.2f}); kept as a separate speaker"
+            )
+            skipped.append(note)
+            continue
+        absorb(source, target, "low_cohesion", similarity)
+
+    # 3. Configured upper bound (max_speakers): merge least coherent speakers.
+    if cfg.max_speakers is not None:
+        while len(active) > max(1, int(cfg.max_speakers)):
+            def rank(speaker_id: str) -> tuple[float, float]:
+                vp = vp_map.get(speaker_id)
+                cohesion = vp.cohesion if vp is not None and vp.cohesion is not None else 1.0
+                return (cohesion, speech_s.get(speaker_id, 0.0))
+
+            source = min(active, key=rank)
+            target, similarity = nearest(source)
+            if target is None:
+                break
+            absorb(source, target, "max_speakers", similarity)
+
+    return merged_turns, list(vp_map.values()), suppressed, skipped
+
+
 def turns_from_labels(
     spans: Sequence[intervals.Interval],
     labels: Sequence[int],
@@ -455,6 +591,7 @@ class DiarizeStage(BaseStage):
         )
 
         exclusive_turns: list[DiarizationTurn] = []
+        suppressed: list[dict[str, object]] = []
         if cfg.backend == "vad_ecapa":
             turns, voiceprints = self._diarize_offline(samples, sample_rate, speech, cfg)
             if not turns:
@@ -484,6 +621,37 @@ class DiarizeStage(BaseStage):
             ]
             if missing:
                 self.warn(f"no clean reference speech for {missing}; those speakers cannot be matched")
+            if cfg.pyannote_merge_enabled:
+                turns, voiceprints, suppressed, skipped = merge_pyannote_speakers(
+                    turns, voiceprints, cfg
+                )
+                remap = {
+                    str(item["speaker_id"]): str(item["merged_into"])
+                    for item in suppressed
+                }
+                if remap and exclusive_turns:
+                    exclusive_turns = [
+                        turn.model_copy(update={"speaker_id": remap.get(turn.speaker_id, turn.speaker_id)})
+                        for turn in exclusive_turns
+                    ]
+                for item in suppressed:
+                    similarity = item.get("similarity")
+                    detail = f", similarity={similarity}" if similarity is not None else ""
+                    self.warn(
+                        f"{item['speaker_id']} absorbed into {item['merged_into']} "
+                        f"({item['reason']}: speech={item['speech_s']}s, "
+                        f"cohesion={item['cohesion']}{detail})"
+                    )
+                for note in skipped:
+                    self.warn(note)
+                self.metrics.update(
+                    suppressed_speakers=float(len(suppressed)),
+                    speaker_merges=float(len(suppressed)),
+                    merge_candidates_kept=float(len(skipped)),
+                )
+                for voiceprint in voiceprints:
+                    if voiceprint.cohesion is not None:
+                        self.metrics[f"cohesion_{voiceprint.speaker_id}"] = float(voiceprint.cohesion)
 
         turns, overlaps = mark_overlaps(turns, cfg)
         if overlaps and cfg.backend == "vad_ecapa":
@@ -523,6 +691,15 @@ class DiarizeStage(BaseStage):
             exclusive_turns=exclusive_turns,
             overlaps=overlaps,
             voiceprints=voiceprints,
+            suppressed_speakers=[
+                str(item["speaker_id"])
+                for item in (suppressed if cfg.backend != "vad_ecapa" else [])
+            ],
+            speaker_cohesion={
+                voiceprint.speaker_id: float(voiceprint.cohesion)
+                for voiceprint in voiceprints
+                if voiceprint.cohesion is not None
+            },
             embedding_backend=cfg.embedding_backend,
             embedding_model=model_id,
             diarization_backend=cfg.backend,

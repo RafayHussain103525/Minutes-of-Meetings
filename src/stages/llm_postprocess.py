@@ -13,6 +13,7 @@ silently truncating the transcript.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -32,6 +33,7 @@ from src.schemas.llm import DialogueDigest, RomanisedBlock
 from src.schemas.mom import MinutesOfMeeting
 from src.schemas.transcript import DialogueTurn, MergedDialogue, RawTranscript
 from src.stages.base import BaseStage, StageError
+from src.stages.transcribe import foreign_script_chars
 from src.utils.language import (
     LanguageProfile,
     language_instruction,
@@ -47,14 +49,180 @@ _MAX_SIMULTANEOUS_GAP_S = 0.05
 _MOSTLY_LOW_CONFIDENCE_SHARE = 0.5
 
 
-def confidence_note(flagged: int, total: int) -> str:
-    """One-line warning for the top of the summary, or an empty string."""
-    if total <= 0 or flagged / total < _MOSTLY_LOW_CONFIDENCE_SHARE:
+_NATIVE_SCRIPT_RE = re.compile(
+    r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u0900-\u097F]"
+)
+_MINUTES_STOPWORDS = frozenset(
+    {
+        "that", "this", "with", "have", "from", "they", "will", "your", "what",
+        "when", "where", "which", "there", "their", "about", "would", "could",
+        "should", "them", "then", "than", "into", "only", "also", "very", "much",
+        "some", "more", "most", "such", "make", "made", "does", "done", "here",
+        "just", "like", "been", "were", "please", "provide", "yours", "okay", "have",
+    }
+)
+_WORD_RE = re.compile(r"[A-Za-z]{4,}")
+
+
+def is_latin_text(text: str) -> bool:
+    """True only when the text has no native (Urdu/Devanagari) or foreign script."""
+    value = (text or "").strip()
+    if not value:
+        return False
+    return not _NATIVE_SCRIPT_RE.search(value) and not foreign_script_chars(value)
+
+
+def confidence_note(flagged: int, total: int, *, unverified: bool = False) -> str:
+    """One-line warning for the top of the summary, or an empty string.
+
+    Whisper supplies real confidence signals, so the warning fires only when at
+    least half the turns are flagged. The audio_llm provider has no confidence
+    score at all: every turn is unverified, so the caution fires even when
+    ``flagged`` is 0.
+    """
+    if total <= 0:
         return ""
-    return (
-        f"Warning: {flagged} of {total} transcript turns were flagged as unreliable "
-        "ASR output. The minutes below are unverified."
-    )
+    if flagged / total >= _MOSTLY_LOW_CONFIDENCE_SHARE:
+        return (
+            f"Warning: {flagged} of {total} transcript turns were flagged as unreliable "
+            "ASR output. The minutes below are unverified."
+        )
+    if unverified:
+        detail = (
+            f" Warning: {flagged} of {total} transcript turns were flagged as unreliable "
+            "ASR output."
+            if flagged
+            else ""
+        )
+        return (
+            "Caution: the transcript was produced by an audio LLM without confidence "
+            f"scores; treat statements as unverified.{detail}"
+        )
+    return ""
+
+
+def is_unverified_provider(raw: RawTranscript, settings: Settings | None = None) -> bool:
+    """audio_llm returns text only, with no real confidence measurement."""
+    if str(raw.asr_model or "").startswith("audio_llm:"):
+        return True
+    return bool(settings is not None and settings.asr.provider == "audio_llm")
+
+
+def sanitize_minutes(
+    mom: MinutesOfMeeting, turns: Sequence[DialogueTurn]
+) -> tuple[MinutesOfMeeting, dict[str, float]]:
+    """Drop uncited or flagged-turn decisions/actions from the minutes.
+
+    The schema already asks the model for ``turn_ids``; this is the deterministic
+    backstop so a flagged hallucination cannot become a decision just because
+    the model repeated it.
+    """
+    by_id = {turn.turn_id: turn for turn in turns}
+    flagged = [turn for turn in turns if turn.low_confidence]
+    forbidden: set[str] = set()
+    for turn in flagged:
+        for word in _WORD_RE.findall(turn.text_native or ""):
+            lowered = word.lower()
+            if lowered not in _MINUTES_STOPWORDS:
+                forbidden.add(lowered)
+    patterns = [
+        re.compile(rf"\b{re.escape(word)}\b", re.IGNORECASE) for word in sorted(forbidden)
+    ]
+    redactions = 0
+
+    def scrub(value: str | None) -> str | None:
+        nonlocal redactions
+        if not value:
+            return value
+        cleaned = value
+        for pattern in patterns:
+            cleaned, count = pattern.subn("[unverified]", cleaned)
+            redactions += count
+        return cleaned
+
+    def has_flagged_word(*values: str | None) -> bool:
+        joined = " ".join(value or "" for value in values)
+        return any(pattern.search(joined) for pattern in patterns)
+
+    decisions = []
+    actions = []
+    dropped_decisions = 0
+    dropped_actions = 0
+
+    def valid_ids(ids: Sequence[str]) -> list[str]:
+        return [turn_id for turn_id in ids if turn_id in by_id]
+
+    for decision in mom.decisions:
+        cited = valid_ids(decision.turn_ids)
+        if (
+            not cited
+            or any(by_id[turn_id].low_confidence for turn_id in cited)
+            or has_flagged_word(decision.decision, decision.rationale)
+        ):
+            dropped_decisions += 1
+            continue
+        decisions.append(
+            decision.model_copy(
+                update={
+                    "turn_ids": cited,
+                    "decision": scrub(decision.decision) or decision.decision,
+                    "rationale": scrub(decision.rationale),
+                }
+            )
+        )
+    for action in mom.action_items:
+        cited = valid_ids(action.turn_ids)
+        if (
+            not cited
+            or any(by_id[turn_id].low_confidence for turn_id in cited)
+            or has_flagged_word(action.task, action.context)
+        ):
+            dropped_actions += 1
+            continue
+        actions.append(
+            action.model_copy(
+                update={
+                    "turn_ids": cited,
+                    "task": scrub(action.task) or action.task,
+                    "context": scrub(action.context),
+                }
+            )
+        )
+    figures = [
+        figure.model_copy(
+            update={
+                "label": scrub(figure.label) or figure.label,
+                "value": scrub(figure.value) or figure.value,
+                "context": scrub(figure.context),
+            }
+        )
+        for figure in mom.key_figures
+        if not has_flagged_word(figure.label, figure.value, figure.context)
+    ]
+    clean_title = scrub(mom.title) or mom.title
+    clean_summary = scrub(mom.executive_summary) or mom.executive_summary
+    clean_agenda = [scrub(item) or item for item in mom.agenda]
+    clean_questions = [scrub(item) or item for item in mom.open_questions]
+    clean_notes = scrub(mom.language_notes)
+    metrics: dict[str, float] = {}
+    if dropped_decisions:
+        metrics["minutes_decisions_dropped"] = float(dropped_decisions)
+    if dropped_actions:
+        metrics["minutes_actions_dropped"] = float(dropped_actions)
+    if redactions:
+        metrics["minutes_flagged_words_redacted"] = float(redactions)
+    return mom.model_copy(
+        update={
+            "title": clean_title,
+            "executive_summary": clean_summary,
+            "agenda": clean_agenda,
+            "open_questions": clean_questions,
+            "language_notes": clean_notes,
+            "decisions": decisions,
+            "action_items": actions,
+            "key_figures": figures,
+        }
+    ), metrics
 
 
 def _clock(seconds: float) -> str:
@@ -177,14 +345,16 @@ class LLMPostprocessStage(BaseStage):
         # leaves a usable, contract-valid transcript behind.
         self.ctx.save_artifact("dialogue.json", self._dialogue(raw, turns))
         low_confidence = sum(1 for turn in turns if turn.low_confidence)
+        unverified = is_unverified_provider(raw, settings)
         self.metrics.update(
             turns=float(len(turns)),
             simultaneous_turns=float(simultaneous),
             low_confidence_turns=float(low_confidence),
             low_confidence_share=round(low_confidence / len(turns), 3),
             rule_romanised_turns=float(sum(1 for turn in turns if turn.text_roman)),
+            unverified_provider=1.0 if unverified else 0.0,
         )
-        note = confidence_note(low_confidence, len(turns))
+        note = confidence_note(low_confidence, len(turns), unverified=unverified)
         # If ASR flagged most of the transcript, the LLM is writing minutes from
         # noise. Say so on the artifact instead of letting the summary read as fact.
         if note:
@@ -200,6 +370,13 @@ class LLMPostprocessStage(BaseStage):
                 self._require_model(client)
                 romanised = self._romanise(client, turns, glossary)
                 mom = self._minutes(client, romanised, raw, glossary)
+                mom, dropped = sanitize_minutes(mom, romanised)
+                self.metrics.update(dropped)
+                if dropped:
+                    self.warn(
+                        "minutes safety: "
+                        + ", ".join(f"{key}={int(value)}" for key, value in dropped.items())
+                    )
                 self._record_generation(client)
                 # Free the model (keep_alive 0): it must not hold host RAM while
                 # the next job's ASR runs.
@@ -355,9 +532,10 @@ class LLMPostprocessStage(BaseStage):
             max_turns=cfg.romanisation_turns_per_batch,
         )
         failed_turns = 0
+        rejected_turns = 0
 
         def process(chunk: Sequence[DialogueTurn]) -> None:
-            nonlocal failed_turns
+            nonlocal failed_turns, rejected_turns
             if not chunk:
                 return
             # Pass 1 must not think: Qwen3's reasoning trace turns a strict
@@ -391,7 +569,19 @@ class LLMPostprocessStage(BaseStage):
                 )
                 return
             for item in block.turns:
-                romanised[item.turn_id] = item.text_roman.strip()
+                candidate = (item.text_roman or "").strip()
+                # WP3: accept the model's romanisation only when it is actually
+                # Roman/Latin script. A model echo of Urdu/Devanagari must never
+                # overwrite the correct rule romanisation already on the turn.
+                if candidate and is_latin_text(candidate):
+                    romanised[item.turn_id] = to_roman(candidate)
+                elif candidate:
+                    rejected_turns += 1
+                    self.log.warning(
+                        "llm.romanisation_rejected",
+                        turn_id=item.turn_id,
+                        reason="native_or_foreign_script",
+                    )
 
         for index, chunk in enumerate(chunks, start=1):
             process(chunk)
@@ -404,11 +594,20 @@ class LLMPostprocessStage(BaseStage):
         missing = [turn.turn_id for turn in turns if not romanised.get(turn.turn_id)]
         if missing:
             self.warn(
-                f"{len(missing)} turn(s) were not romanised by the model; native text preserved"
+                f"{len(missing)} turn(s) were not romanised by the model; rule romanisation kept"
             )
         self.metrics["romanisation_chunks"] = float(len(chunks))
         if failed_turns:
             self.metrics["romanisation_failed_turns"] = float(failed_turns)
+        accepted = sum(1 for turn in turns if romanised.get(turn.turn_id))
+        self.metrics["romanisation_llm_accepted"] = float(accepted)
+        self.metrics["romanisation_llm_rejected"] = float(rejected_turns)
+        self.metrics["romanisation_rule_kept"] = float(len(turns) - accepted)
+        if rejected_turns:
+            self.warn(
+                f"{rejected_turns} turn(s) from the model echoed native or foreign script; "
+                "rule romanisation kept instead"
+            )
         return [
             turn.model_copy(
                 update={
@@ -430,8 +629,14 @@ class LLMPostprocessStage(BaseStage):
         glossary: Sequence[str] = (),
     ) -> MinutesOfMeeting:
         cfg = self.ctx.settings.llm
-        text = format_dialogue(turns)
         flagged = sum(1 for turn in turns if turn.low_confidence)
+        # Flagged turns stay in dialogue.json, but the minutes writer only sees
+        # the turns that passed the quality gate (or all turns if none did).
+        unflagged = [turn for turn in turns if not turn.low_confidence]
+        minutes_turns = unflagged if unflagged else list(turns)
+        self.metrics["minutes_input_turns"] = float(len(minutes_turns))
+        self.metrics["minutes_excluded_flagged_turns"] = float(len(turns) - len(minutes_turns))
+        text = format_dialogue(minutes_turns)
         # The speakers' language decides the language of the minutes. The old
         # prompt said "write in clear English", so an Urdu meeting was answered
         # in English. Detection reads the native text, which survives romanisation.
@@ -441,10 +646,12 @@ class LLMPostprocessStage(BaseStage):
         self.metrics["minutes_language"] = profile.metric_id
         self.log.info("llm.minutes_language", code=profile.code, detail=profile.describe())
         instruction = language_instruction(profile)
+        unverified = is_unverified_provider(raw, self.ctx.settings)
         metadata = (
             f"duration={raw.duration_s:.0f}s, speakers={len({t.speaker_id for t in turns})}, "
             f"asr={raw.asr_model}, asr_language={raw.language or 'unknown'}, "
             f"low_confidence_turns={flagged}/{len(turns)}"
+            + (", transcript_unverified=audio_llm_has_no_confidence_scores" if unverified else "")
         )
         prompt_tokens = estimate_tokens(text)
         self.metrics["minutes_input_tokens_est"] = float(prompt_tokens)
@@ -466,7 +673,7 @@ class LLMPostprocessStage(BaseStage):
             return _with_language_note(mom, profile)
 
         self.metrics["minutes_single_pass"] = 0.0
-        digests = self._digest(client, turns)
+        digests = self._digest(client, minutes_turns)
         digests = self._reduce_digests(client, digests, limit)
         condensed = self._format_digests(digests)
         self.metrics["digest_chunks"] = float(len(digests))
@@ -650,7 +857,9 @@ def regenerate_minutes(
     if not turns:
         raise StageError("dialogue.json holds no turns")
     flagged = sum(1 for turn in turns if turn.low_confidence)
-    note = confidence_note(flagged, len(turns))
+    note = confidence_note(
+        flagged, len(turns), unverified=is_unverified_provider(raw, settings)
+    )
     stage = LLMPostprocessStage(_JobDirContext(settings, job_dir))
     with stage._client() as client:
         stage._require_model(client)
@@ -660,6 +869,13 @@ def regenerate_minutes(
             raw,
             merge_glossary(raw.hotwords, settings.asr.domain_glossary),
         )
+        mom, dropped = sanitize_minutes(mom, turns)
+        stage.metrics.update(dropped)
+        if dropped:
+            stage.warn(
+                "minutes safety: "
+                + ", ".join(f"{key}={int(value)}" for key, value in dropped.items())
+            )
         stage._record_generation(client)
         client.unload()
     mom = _with_participants(mom, turns)

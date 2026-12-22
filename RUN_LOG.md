@@ -1496,3 +1496,73 @@ model gives a clean sentence. The difference:
 Decision: keep **Whisper large-v3** as the default provider
 (`AI_ASR__PROVIDER=whisper`, code default, `.env` set back to whisper).
 `audio_llm`/gemma4:e4b stays as the faster opt-in option, not the default.
+
+## D36 - Supervisor run v5: kill hallucinations, restore guarantees (2026-12-21)
+
+Start time: 2026-12-21 13:35 PST (America/Los_Angeles). Branch: `main` after merge
+`360d7ff`. Supervisor: Buffy (one 3-hour run, no questions; defaults recorded here).
+
+Baseline job: `1d9fa5d90c94444e8e4555668209b049` (53 min, audio_llm Qwen3-Omni-30B-A3B).
+Defaults chosen:
+
+* Replay the saved job artifacts first; do not assume the job is clean.
+* Gating is allowed before the model call; flagged text is kept in the artifact.
+* `bench/score.py` gets shared detector thresholds and a `--dry-run` mode.
+* The 53-minute baseline clip cannot be rerun end to end on CPU inside this run
+  (its Stage 7 alone took ~6.7 h); verification uses the short clip through the
+  API plus replayed artifacts, and any unmeasured item is reported as unverified.
+* A job (`a63dbbefff494ff7a2fa23f9e73c333b`) was already running Stage 7 on the
+  old image at run start. It is left alone while code is edited; any rebuild
+  decision is recorded when it is made.
+
+### D36 result (end 2026-12-21 14:21 PST)
+
+Final code is uncommitted on `main`. `pytest -q -o addopts="" tests`:
+`214 passed, 1 skipped`. `bench/score.py --help` and `--dry-run` both exit 0
+without weights.
+
+| package | state | evidence |
+| --- | --- | --- |
+| WP0 detectors (`bench/score.py`) | merged | baseline job `1d9fa5d9...` replay: 8/8 known-bad segments caught; detector counts `{'sparse_text': 1, 'glossary_echo': 4, 'meta_text': 2, 'words_per_second': 5, 'repetition': 1}`; final job `e8a513b0...`: 0 detector matches |
+| WP1 prompts (`src/llm/prompts.py`) | merged | new tests assert no `Hostinger`, `VMA`, `Virtual Scribe`, `cost effective`, `domain` in default prompts; glossary still injected; container check `'Hostinger' in AUDIO_LLM_TRANSCRIBE_SYSTEM` = False |
+| WP2 audio_llm guards (`audio_llm.py`, `transcribe.py`, `settings.py`) | merged | fake-server tests: known-bad texts flagged/gated (8/8), clean control unflagged, 0.7 s sliver and silent clip gated before send; replay of baseline: 8 texts flagged, 12 clips <1.5 s gated; final job transcribe: 3 clips sent, 0 gated, 0 flagged |
+| WP3 romanisation validation (`llm_postprocess.py`) | merged | tests: Urdu echo -> rule kept, Roman answer -> llm kept, foreign script -> rule kept; baseline replay of the 5 native-script turns (prompt listed 3) -> 0 native left, sources llm 185 / rule 5; final job sources llm 3 / rule 0 |
+| WP4 minutes safety (`llm_postprocess.py`, `prompts.py`) | merged | test with flagged Hostinger turn drops 2 decisions + 2 actions and leaves no Hostinger in mom.json; audio_llm caution appears even at 0 flagged; fallback test still passes; baseline mom replay: Hostinger removed (4 flagged words redacted); final job mom has Caution prefix |
+| WP5 diarization guard (`diarize.py`, `settings.py`, schema) | merged | unit tests for tiny merge, low-cohesion merge, low-cohesion keep, max_speakers bound, new schema fields; **replay only** on saved `1d9fa` artifact: speakers 8 -> 6, overlap windows 10 -> 9, overlap turns 20 -> 18; suppressed SPK_03 (tiny, 1.2 s) and SPK_02 (cohesion 0.2562, similarity 0.434); SPK_05 kept (cohesion 0.4557, nearest 0.2375 < 0.30) |
+| WP6 defaults + verification | merged | production `docker-compose.cpu.yml` still defaults `ASR_PROVIDER=whisper`; omni-test/single keep `audio_llm` plus guard env; single image rebuilt; final job `e8a513b0d5ce4eef9c6ce89d587ad8c2` through `POST /api/v1/jobs` succeeded end to end |
+
+Before/after on baseline job `1d9fa5d90c94444e8e4555668209b049` (53 min; old
+artifacts replayed with the new pure guards, NOT a fresh 53-min run):
+
+| metric | before (saved artifact) | after (replayed guards) |
+| --- | --- | --- |
+| known-bad segments caught | 0/8 (0 flagged) | 8/8 (4 gated by <1.5 s + 4 flagged; replay flags all 8 texts, 12 clips <1.5 s gated) |
+| flagged turns | 0/190 | 8/190 in text replay (live run would gate 12 clips first) |
+| native-script turns in dialogue | 5 (T0057, T0074, T0124, T0132, T0164) | 0 |
+| romanisation sources | llm 189 / rule 1 | llm 185 / rule 5 |
+| overlapping turns (dialogue simultaneous) | 71 | not recomputed on the saved dialogue |
+| diarization overlap windows / overlap turns | 10 / 20 | 9 / 18 (replay) |
+| speakers detected | 8 | 6 (replay) |
+| Hostinger mentions transcript / mom.json | 6 / 1 | 6 (flagged, kept verbatim) / 0 |
+| mom.json | present, summary, 0 actions | present, summary, 0 actions |
+
+Final real job `e8a513b0d5ce4eef9c6ce89d587ad8c2` (perfume clip, 59.7 s, 1 speaker):
+stages ingest/denoise/diarize/separate/assemble/transcribe succeeded; llm_postprocess
+`degraded` only because the audio_llm caution warning was attached (expected: no
+confidence scores). 3 turns, 0 gated, 0 flagged, 0 native-script turns, sources
+llm 3; Hostinger transcript/mom 0/0; mom present with summary and Caution prefix,
+0 decisions, 0 action items. Diarize: 1 speaker, cohesion 0.636, 0 overlaps.
+Total API job time ~4 min (models warm). Single-container start initially failed
+with `/usr/bin/env: 'bash\r'`; `scripts/run_allinone.sh` was converted to LF and
+the image rebuilt; health then returned `{"status":"ok"}`.
+
+Still wrong / not verified:
+
+* The 53-minute baseline clip was not rerun end to end (its Stage 7 alone took
+  ~6.7 h before); WP2/WP3/WP4/WP5 before/after numbers on it are artifact replays.
+* WP5 replay reduces 8 speakers to 6, not 4. SPK_05 stays because its nearest
+  voice is only 0.24 similar. No ground-truth speaker count or transcript exists.
+* No real job yet produced a cited action item (both short clip and baseline have
+  0 action items), so the citation path is covered by unit tests only.
+* The baseline job had 5 native-script turns, not the 3 listed in the brief.
+* Changes are uncommitted; nothing was pushed.

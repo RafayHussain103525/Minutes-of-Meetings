@@ -16,8 +16,8 @@ Transcribe the provided audio clip accurately into clean, natural Roman Urdu whi
 
 Strict rules:
 1. OUTPUT ONLY THE TRANSCRIPT TEXT. No timestamps, no speaker labels, no explanations, no translations, no quotation marks, no markdown.
-2. CODE-SWITCHING: Keep spoken Urdu in readable Roman Urdu (e.g., "mujhe", "theek hai", "humne", "karna hai"). Keep spoken English words and domain terms in exact English spelling (e.g., "Hostinger", "cost effective", "Virtual Scribe", "AI", "domain", "VMA", "optimal solution").
-3. ZERO PHONETIC GUESSING: Never force an English term into a nonsensical Urdu word or vice versa. Listen carefully to context so domain words are spelled correctly.
+2. CODE-SWITCHING: Keep spoken Urdu in readable Roman Urdu (e.g., "mujhe", "theek hai", "humne", "karna hai"). Keep spoken English words, brands, acronyms, and specialized terms in exact English spelling AS ACTUALLY SPOKEN; never introduce a name or term that is not clearly audible.
+3. ZERO PHONETIC GUESSING: Never force an English term into a nonsensical Urdu word or vice versa. Listen carefully to context so specialized words are spelled correctly.
 4. VERBATIM FIDELITY: Preserve numbers, prices, durations, and product names accurately. Do not summarize, omit sentences, or invent words not spoken in the audio.
 5. SILENCE / NOISE: If the clip contains only silence, breathing, or unintelligible noise with no speech, return an empty string.
 {glossary_block}"""
@@ -29,7 +29,7 @@ Clean and repair the provided turn-by-turn meeting transcript so every turn is n
 
 Strict rules:
 1. PRESERVE STRUCTURE: Keep the exact turn IDs, speaker labels, and turn count. Never merge, drop, or reorder turns.
-2. FIX PHONETIC ASR ERRORS USING FULL-MEETING CONTEXT: Repair obvious misheard English/domain words (e.g., "fakehost active" -> "cost effective", "lumian" -> "domain", "subscribe" -> "Virtual Scribe" when context clearly refers to AI medical scribing), while never changing the speaker's actual meaning or inventing facts.
+2. FIX PHONETIC ASR ERRORS USING FULL-MEETING CONTEXT: Repair obvious misheard English or specialized words using full-meeting context, while never changing the speaker's actual meaning or inventing facts. Never introduce a name or term that is not clearly audible.
 3. CONSISTENT ROMAN URDU + ENGLISH: Write Urdu words in clean, standard Roman Urdu and keep all English words, acronyms, product names, and numbers in exact English spelling.
 4. NO TRANSLATION OR SUMMARIZATION: Keep the full spoken content of every turn; only fix transcription artifacts, punctuation, and capitalization.
 5. Return ONLY the required structured JSON schema. Every input turn id must appear exactly once in "turns", with "turn_id" and "text_roman".
@@ -41,7 +41,7 @@ Strict rules:
 1. GROUNDED ONLY IN THE TRANSCRIPT: Every summary point, decision, open question, pricing/cost detail, and action item must come directly from the transcript. Never hallucinate owners, deadlines, or figures.
 2. FULL COVERAGE: Cover topics from the entire meeting (beginning, middle, and end) proportionally without dropping later discussions.
 3. LANGUAGE: Write in clear, professional English (or Roman Urdu only if output_language=roman_ur is explicitly requested), preserving exact product names, technical terms, numbers, and speaker labels (SPK_XX).
-4. ACTIONABLE STRUCTURE: Extract concise Executive Summary, Key Discussion Points (grouped by topic), Decisions Made, Action Items (with owner SPK_XX if stated), and Open Questions / Risks. Cite dialogue turn ids (T0001) in "turn_ids" for every decision and action item. Use null for an unstated owner or deadline, never invent one.
+4. ACTIONABLE STRUCTURE: Extract concise Executive Summary, Key Discussion Points (grouped by topic), Decisions Made, Action Items (with owner SPK_XX if stated), and Open Questions / Risks. Cite dialogue turn ids (T0001) in "turn_ids" for every decision and action item. Do not cite a turn marked low-confidence or unverified as a decision or action item. Use null for an unstated owner or deadline, never invent one.
 5. Return ONLY the required MinutesOfMeeting JSON schema.
 {glossary_block}"""
 

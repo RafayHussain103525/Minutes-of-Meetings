@@ -153,6 +153,14 @@ class DiarizationSettings(_Section):
     # Any cluster with less total speech than this is background noise, not a
     # participant: it is absorbed into the nearest cluster by centroid cosine.
     fallback_merge_min_speech_s: float = 3.5
+    # Pyannote path merge guard (WP5): tiny or incoherent clusters are absorbed
+    # into the nearest voice and reported in ``suppressed_speakers``. A
+    # low-cohesion cluster is only merged when the nearest voice is at least
+    # ``pyannote_merge_min_similarity`` similar; otherwise it is kept and warned.
+    pyannote_merge_enabled: bool = True
+    pyannote_merge_min_speech_s: float = 3.5
+    pyannote_merge_min_cohesion: float = 0.55
+    pyannote_merge_min_similarity: float = 0.30
 
     @model_validator(mode="after")
     def _check_speaker_bounds(self) -> DiarizationSettings:
@@ -231,7 +239,22 @@ class ASRSettings(_Section):
     # Deterministic verbatim transcription (greedy decoding).
     audio_llm_temperature: float = 0.0
     # Hard cap on one clip's answer: a looping decode must never run forever.
+    # The payload scales it down per clip (~dur*6+16) so a short sliver cannot
+    # emit hundreds of tokens.
     audio_llm_max_tokens: int = 512
+    audio_llm_tokens_per_second: float = 6.0
+    audio_llm_max_tokens_floor: int = 16
+    # Anti-repeat sampling (WP2). Greedy temp 0 with no penalty looped.
+    audio_llm_frequency_penalty: float = 0.3
+    audio_llm_presence_penalty: float = 0.2
+    audio_llm_repeat_penalty: float = 1.15
+    audio_llm_repeat_last_n: int = 128
+    audio_llm_top_p: float = 0.9
+    # Clip gate before sending (WP2): effective minimum duration, voiced-frame
+    # share and median level in dBFS. Gated clips are counted, never hidden.
+    audio_llm_min_clip_s: float = 1.5
+    audio_llm_min_voiced_fraction: float = 0.15
+    audio_llm_min_median_dbfs: float = -45.0
     # Gemma 4 thinks by default; empty omits the field (Qwen3-Omni has no
     # reasoning mode and does not need it).
     audio_llm_reasoning_effort: str = ""

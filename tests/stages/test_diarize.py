@@ -11,6 +11,7 @@ from src.stages.diarize import (
     cluster_embeddings,
     low_cohesion_voiceprints,
     mark_overlaps,
+    merge_pyannote_speakers,
     merge_small_clusters,
     pad_to_common_length,
     select_reference_segments,
@@ -242,6 +243,108 @@ def test_low_cohesion_voiceprints_flags_only_incoherent_voices():
     )
     flagged = low_cohesion_voiceprints([loose, tight, unknown])
     assert [voiceprint.speaker_id for voiceprint in flagged] == ["SPK_01"]
+
+
+def _vp(speaker_id: str, embedding: list[float], cohesion: float | None) -> Voiceprint:
+    return Voiceprint(
+        speaker_id=speaker_id,
+        embedding=embedding,
+        backend="wespeaker_onnx",
+        model_id="test",
+        segment_count=3,
+        speech_s=10.0,
+        cohesion=cohesion,
+    )
+
+
+def test_pyannote_merge_absorbs_tiny_cluster_and_reports_it():
+    turns = [
+        DiarizationTurn(start=0.0, end=20.0, speaker_id="SPK_01"),
+        DiarizationTurn(start=20.0, end=21.0, speaker_id="SPK_03"),
+        DiarizationTurn(start=21.0, end=40.0, speaker_id="SPK_02"),
+    ]
+    voiceprints = [
+        _vp("SPK_01", [1.0, 0.0], 0.9),
+        _vp("SPK_02", [0.0, 1.0], 0.9),
+    ]
+    merged, remaining, suppressed, skipped = merge_pyannote_speakers(
+        turns, voiceprints, DiarizationSettings()
+    )
+    assert [item["speaker_id"] for item in suppressed] == ["SPK_03"]
+    assert suppressed[0]["reason"] == "tiny"
+    assert suppressed[0]["merged_into"] in {"SPK_01", "SPK_02"}
+    assert {turn.speaker_id for turn in merged} == {"SPK_01", "SPK_02"}
+    assert len(remaining) == 2
+    assert skipped == []
+
+
+def test_pyannote_merge_low_cohesion_merges_only_close_voice():
+    turns = [
+        DiarizationTurn(start=0.0, end=20.0, speaker_id="SPK_01"),
+        DiarizationTurn(start=20.0, end=40.0, speaker_id="SPK_02"),
+    ]
+    close = [
+        _vp("SPK_01", [1.0, 0.0], 0.9),
+        _vp("SPK_02", [0.95, 0.31], 0.30),
+    ]
+    merged, remaining, suppressed, skipped = merge_pyannote_speakers(
+        turns, close, DiarizationSettings()
+    )
+    assert [item["speaker_id"] for item in suppressed] == ["SPK_02"]
+    assert suppressed[0]["reason"] == "low_cohesion"
+    assert len(remaining) == 1
+    assert skipped == []
+
+
+def test_pyannote_merge_keeps_low_cohesion_when_no_close_voice():
+    turns = [
+        DiarizationTurn(start=0.0, end=20.0, speaker_id="SPK_01"),
+        DiarizationTurn(start=20.0, end=40.0, speaker_id="SPK_02"),
+    ]
+    far = [
+        _vp("SPK_01", [1.0, 0.0], 0.9),
+        _vp("SPK_02", [0.0, 1.0], 0.30),
+    ]
+    merged, remaining, suppressed, skipped = merge_pyannote_speakers(
+        turns, far, DiarizationSettings()
+    )
+    assert suppressed == []
+    assert len(remaining) == 2
+    assert len(skipped) == 1
+    assert "kept as a separate speaker" in skipped[0]
+    assert {turn.speaker_id for turn in merged} == {"SPK_01", "SPK_02"}
+
+
+def test_pyannote_merge_enforces_max_speakers_bound():
+    turns = [
+        DiarizationTurn(start=float(i * 10), end=float(i * 10 + 8), speaker_id=f"SPK_{i + 1:02d}")
+        for i in range(4)
+    ]
+    voiceprints = [
+        _vp(f"SPK_{i + 1:02d}", [1.0, float(i) * 0.05], 0.6 + i * 0.05)
+        for i in range(4)
+    ]
+    cfg = DiarizationSettings(max_speakers=2)
+    _merged, remaining, suppressed, _skipped = merge_pyannote_speakers(
+        turns, voiceprints, cfg
+    )
+    assert len(remaining) == 2
+    assert len(suppressed) == 2
+    assert all(item["reason"] in {"low_cohesion", "max_speakers"} for item in suppressed)
+
+
+def test_diarization_schema_reports_suppressed_speakers_and_cohesion():
+    from src.schemas.diarization import DiarizationResult
+
+    result = DiarizationResult(
+        audio_path="a.wav",
+        duration_s=10.0,
+        sample_rate=16000,
+        suppressed_speakers=["SPK_03"],
+        speaker_cohesion={"SPK_01": 0.9},
+    )
+    assert result.suppressed_speakers == ["SPK_03"]
+    assert result.speaker_cohesion == {"SPK_01": 0.9}
 
 
 def test_pad_to_common_length_zero_pads_short_windows():

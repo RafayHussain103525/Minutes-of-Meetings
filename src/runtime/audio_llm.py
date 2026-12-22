@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import base64
 import math
+import re
 import time
+import wave
 from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlparse, urlunparse
@@ -44,6 +46,7 @@ from src.llm.prompts import (
 from src.schemas.transcript import TranscriptSegment
 from src.utils import audio
 from src.utils.logging import get_logger
+from src.utils.romanise import to_roman
 
 log = get_logger(__name__)
 
@@ -254,6 +257,105 @@ def plan_pause_aware_clips(
 
 DEFAULT_CHAT_PROMPT = DEFAULT_TRANSCRIBE_INSTRUCTION
 
+# ---------------------------------------------------------------------------
+# Output quality guards (WP2)
+# ---------------------------------------------------------------------------
+MAX_WORDS_PER_SECOND = 7.0
+MAX_REPETITION_RATIO = 0.6
+META_TEXT_RE = re.compile(
+    r"(please provide the audio|the audio clip contains|i can help with|"
+    r"as an ai\b|i cannot transcribe)",
+    re.IGNORECASE,
+)
+# Previously hardcoded prompt-example terms. They are never injected into a
+# prompt now; the detector keeps them so a model that still echoes them (or a
+# replay of an old artifact) is flagged.
+LEAKED_PROMPT_TERMS = (
+    "hostinger",
+    "vma",
+    "virtual scribe",
+    "cost effective",
+    "optimal solution",
+)
+GLOSSARY_ECHO_MAX_DURATION_S = 3.0
+SPARSE_MIN_DURATION_S = 3.5
+SPARSE_MAX_WORDS = 1
+_NATIVE_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u0900-\u097F]")
+
+
+def _wav_duration_s(path: Path) -> float:
+    """Duration of a WAV file from its header, without decoding samples."""
+    try:
+        with wave.open(str(path), "rb") as handle:
+            rate = handle.getframerate() or 0
+            return handle.getnframes() / float(rate) if rate > 0 else 0.0
+    except (OSError, wave.Error):
+        return 0.0
+
+
+def word_count(text: str) -> int:
+    return len([word for word in re.split(r"\s+", (text or "").strip()) if word])
+
+
+def words_per_second(text: str, duration_s: float) -> float:
+    return word_count(text) / max(float(duration_s), 0.05)
+
+
+def repetition_ratio(text: str) -> float:
+    """Share of repeated 3-grams: 0.0 = all new, 1.0 = one repeated phrase."""
+    words = [word.lower() for word in re.split(r"\s+", (text or "").strip()) if word]
+    if len(words) < 3:
+        return 0.0
+    grams = [tuple(words[index : index + 3]) for index in range(len(words) - 2)]
+    return (len(grams) - len(set(grams))) / len(grams)
+
+
+def has_native_script(text: str) -> bool:
+    return bool(_NATIVE_SCRIPT_RE.search(text or ""))
+
+
+def assess_output(
+    text: str, duration_s: float, glossary: Sequence[str] = ()
+) -> list[str]:
+    """Reasons an audio-LLM answer looks hallucinated (empty = plausible)."""
+    reasons: list[str] = []
+    if META_TEXT_RE.search(text or ""):
+        reasons.append("meta_text")
+    if repetition_ratio(text or "") > MAX_REPETITION_RATIO:
+        reasons.append("repetition")
+    if words_per_second(text or "", duration_s) > MAX_WORDS_PER_SECOND:
+        reasons.append("words_per_second")
+    lowered = (text or "").lower()
+    terms = [str(term).strip().lower() for term in glossary if str(term).strip()]
+    terms.extend(LEAKED_PROMPT_TERMS)
+    if float(duration_s) < GLOSSARY_ECHO_MAX_DURATION_S:
+        for term in dict.fromkeys(terms):
+            if term and term in lowered:
+                reasons.append("glossary_echo")
+                break
+    if (
+        float(duration_s) >= SPARSE_MIN_DURATION_S
+        and 0 < word_count(text or "") <= SPARSE_MAX_WORDS
+    ):
+        reasons.append("sparse_text")
+    return reasons
+
+
+def sanitise_output(
+    text: str, duration_s: float, glossary: Sequence[str] = ()
+) -> tuple[str, str | None]:
+    """Flag hallucination signs and normalise native script to Roman.
+
+    The text is never deleted: the caller keeps it verbatim and marks the
+    segment low-confidence with the returned reason. Native-script answers are
+    converted with the deterministic romaniser so the dialogue stays Roman.
+    """
+    cleaned = (text or "").strip()
+    reasons = assess_output(cleaned, duration_s, glossary)
+    if has_native_script(cleaned):
+        cleaned = to_roman(cleaned)
+    return cleaned, (",".join(reasons) if reasons else None)
+
 
 class AudioLLMTranscriber:
     """Call a local audio model through an OpenAI-compatible route."""
@@ -272,6 +374,13 @@ class AudioLLMTranscriber:
         max_tokens: int = 512,
         reasoning_effort: str = "",
         timeout_s: float = 600.0,
+        frequency_penalty: float = 0.3,
+        presence_penalty: float = 0.2,
+        repeat_penalty: float = 1.15,
+        repeat_last_n: int = 128,
+        top_p: float = 0.9,
+        tokens_per_second: float = 6.0,
+        max_tokens_floor: int = 16,
         http_client: httpx.Client | None = None,
     ) -> None:
         # host.docker.internal resolves to IPv6 first inside Docker and that
@@ -289,7 +398,21 @@ class AudioLLMTranscriber:
         self.max_tokens = int(max_tokens)
         self.reasoning_effort = (reasoning_effort or "").strip()
         self.timeout_s = float(timeout_s)
-        self.stats: dict[str, float] = {"clips": 0.0, "audio_s": 0.0, "wall_s": 0.0}
+        self.glossary = [str(term) for term in (glossary or []) if str(term).strip()]
+        self.frequency_penalty = float(frequency_penalty)
+        self.presence_penalty = float(presence_penalty)
+        self.repeat_penalty = float(repeat_penalty)
+        self.repeat_last_n = int(repeat_last_n)
+        self.top_p = float(top_p)
+        self.tokens_per_second = float(tokens_per_second)
+        self.max_tokens_floor = int(max_tokens_floor)
+        self.stats: dict[str, float] = {
+            "clips": 0.0,
+            "audio_s": 0.0,
+            "wall_s": 0.0,
+            "clips_gated": 0.0,
+            "clips_flagged": 0.0,
+        }
         self._client = http_client or httpx.Client(
             base_url=ipv4_base_url(self.base_url),
             timeout=httpx.Timeout(timeout_s, connect=10.0),
@@ -392,7 +515,16 @@ class AudioLLMTranscriber:
                 files={"file": (clip_path.name, handle, "audio/wav")},
             )
 
-    def build_chat_payload(self, encoded_audio: str) -> dict[str, Any]:
+    def max_tokens_for_clip(self, duration_s: float | None) -> int:
+        """Per-clip answer cap: a 0.7 s sliver must not emit 512 tokens."""
+        if duration_s is None or duration_s <= 0:
+            return self.max_tokens
+        scaled = int(round(float(duration_s) * self.tokens_per_second)) + self.max_tokens_floor
+        return max(self.max_tokens_floor, min(self.max_tokens, scaled))
+
+    def build_chat_payload(
+        self, encoded_audio: str, duration_s: float | None = None
+    ) -> dict[str, Any]:
         """The exact ``/v1/chat/completions`` body with base64 WAV input_audio."""
         payload: dict[str, Any] = {
             "model": self.model,
@@ -410,7 +542,12 @@ class AudioLLMTranscriber:
                 },
             ],
             "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "top_p": self.top_p,
+            "max_tokens": self.max_tokens_for_clip(duration_s),
+            "frequency_penalty": self.frequency_penalty,
+            "presence_penalty": self.presence_penalty,
+            "repeat_penalty": self.repeat_penalty,
+            "repeat_last_n": self.repeat_last_n,
             "stream": False,
         }
         if self.reasoning_effort:
@@ -419,7 +556,10 @@ class AudioLLMTranscriber:
 
     def _post_chat(self, clip_path: Path) -> httpx.Response:
         encoded = base64.b64encode(clip_path.read_bytes()).decode()
-        return self._client.post("/v1/chat/completions", json=self.build_chat_payload(encoded))
+        duration = _wav_duration_s(clip_path)
+        return self._client.post(
+            "/v1/chat/completions", json=self.build_chat_payload(encoded, duration)
+        )
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -428,6 +568,11 @@ class AudioLLMTranscriber:
             "language": self.language,
             "mode": self.mode,
             "temperature": self.temperature,
+            "top_p": self.top_p,
+            "frequency_penalty": self.frequency_penalty,
+            "presence_penalty": self.presence_penalty,
+            "repeat_penalty": self.repeat_penalty,
+            "repeat_last_n": self.repeat_last_n,
         }
 
 
@@ -489,15 +634,39 @@ def transcribe_ranges(
     hard_max_s: float = 29.5,
     edge_pad_s: float = 0.15,
     speech_intervals: Sequence[tuple[float, float]] | None = None,
+    min_clip_s: float = 1.5,
+    min_voiced_fraction: float = 0.15,
+    min_median_dbfs: float = -45.0,
 ) -> tuple[list[TranscriptSegment], int]:
     """Transcribe one speaker track, one pause-aligned clip per call.
 
     Times are absolute file time because the track keeps the meeting timeline.
     ``on_error="warn"`` keeps going after a failed clip; the default raises so
     a dead server is not reported as a silent transcript.
+
+    Clips shorter than ``min_clip_s`` or below the energy gate are not sent to
+    the model; they are counted in ``transcriber.stats`` so the stage can
+    report them. Answers that look hallucinated are kept verbatim and marked
+    ``low_confidence`` with a reason; native script is romanised.
     """
     samples, rate = audio.read_wav(track_path)
     hard = min(hard_max_s, max_clip_s - 0.5) if max_clip_s > 0 else hard_max_s
+    effective_min = max(min_range_s, min_clip_s)
+    stats = getattr(transcriber, "stats", None)
+    if stats is not None:
+        for key in ("clips_gated", "clips_flagged"):
+            stats.setdefault(key, 0.0)
+
+    def bump(key: str, amount: float = 1.0) -> None:
+        if stats is not None:
+            stats[key] = stats.get(key, 0.0) + amount
+
+    # Ranges shorter than the gate are dropped by plan_pause_aware_clips;
+    # count them here first so they are reported, not silently lost.
+    for raw_start, raw_end in ranges:
+        if float(raw_end) - float(raw_start) < effective_min - 1e-6:
+            bump("clips_gated")
+            bump("gated_too_short")
     windows = plan_pause_aware_clips(
         samples,
         rate,
@@ -506,17 +675,46 @@ def transcribe_ranges(
         target_max_s=target_max_s,
         soft_max_s=min(soft_max_s, hard - 0.1),
         hard_max_s=hard,
-        min_clip_s=min_range_s,
+        min_clip_s=effective_min,
         edge_pad_s=edge_pad_s,
         speech_intervals=speech_intervals,
     )
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
+    glossary = tuple(getattr(transcriber, "glossary", ()) or ())
     segments: list[TranscriptSegment] = []
     sent = 0
     for index, (start, end) in enumerate(windows):
+        duration = float(end) - float(start)
+        if duration < min_clip_s - 1e-6:
+            bump("clips_gated")
+            bump("gated_too_short")
+            log.info("asr.audio_llm_clip_gated", start=start, end=end, reason="too_short")
+            continue
+        centres, levels = _frame_energies(samples, rate, start, end)
+        if not levels:
+            bump("clips_gated")
+            bump("gated_no_audio")
+            continue
+        voiced = sum(1 for level in levels if level >= min_median_dbfs) / len(levels)
+        levels_sorted = sorted(levels)
+        median = levels_sorted[len(levels_sorted) // 2]
+        if voiced < min_voiced_fraction or median < min_median_dbfs:
+            bump("clips_gated")
+            bump("gated_energy")
+            log.info(
+                "asr.audio_llm_clip_gated",
+                start=start,
+                end=end,
+                reason="energy",
+                voiced_fraction=round(voiced, 3),
+                median_dbfs=round(median, 1),
+            )
+            continue
         clip = audio.slice_samples(samples, rate, start, end)
         if clip.size < int(min(0.05, min_range_s) * rate):
+            bump("clips_gated")
+            bump("gated_no_audio")
             continue
         clip_path = work / f"_llm_{segment_prefix}{index:04d}.wav"
         audio.write_wav(clip_path, clip, rate)
@@ -530,15 +728,29 @@ def transcribe_ranges(
         finally:
             clip_path.unlink(missing_ok=True)
         sent += 1
-        transcriber.stats["audio_s"] += float(end) - float(start)
-        if not text:
+        if stats is not None:
+            stats["audio_s"] = stats.get("audio_s", 0.0) + duration
+        cleaned, reason = sanitise_output(text, duration, glossary)
+        if not cleaned:
             continue
+        if reason:
+            bump("clips_flagged")
+            for token in reason.split(","):
+                bump(f"flag_{token}")
+            log.warning(
+                "asr.audio_llm_clip_flagged",
+                start=start,
+                end=end,
+                reason=reason,
+            )
         segments.append(
             TranscriptSegment(
                 segment_id=f"{segment_prefix}{index:04d}",
                 start=round(float(start), 3),
                 end=round(float(end), 3),
-                text=text,
+                text=cleaned,
+                low_confidence=reason is not None,
+                confidence_reason=reason,
             )
         )
     return segments, sent

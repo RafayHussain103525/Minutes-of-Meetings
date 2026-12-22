@@ -23,7 +23,9 @@ from src.llm.prompts import (
 from src.runtime.audio_llm import (
     AudioLLMError,
     AudioLLMTranscriber,
+    assess_output,
     plan_pause_aware_clips,
+    sanitise_output,
     transcribe_ranges,
 )
 from src.schemas.transcript import DialogueTurn
@@ -181,6 +183,198 @@ def test_default_transcriber_is_greedy_and_capped():
     assert ASRSettings().audio_llm_max_tokens == 512
 
 
+# --- WP2 output guards -------------------------------------------------------
+
+KNOWN_BAD_SEGMENTS = [
+    ("SPK_01-llm0002", 4.237, "Justin", True),
+    (
+        "SPK_03-llm0000",
+        2.1,
+        "Hostinger is a cost effective solution for domain and VMA.",
+        False,
+    ),
+    (
+        "SPK_04-llm0003",
+        1.007,
+        "Yes, I can help with that. Please provide the audio clip you'd like me to transcribe.",
+        True,
+    ),
+    (
+        "SPK_04-llm0008",
+        0.747,
+        "The audio clip contains only a single non-verbal sound: a human sigh or groan. "
+        "There is no speech, music, or other discernible sound. Therefore, the verbatim "
+        "transcription is:\n\nHmm.",
+        True,
+    ),
+    (
+        "SPK_04-llm0009",
+        0.755,
+        "Hostinger is a cost effective solution for domain and VMA.",
+        True,
+    ),
+    (
+        "SPK_06-llm0000",
+        6.722,
+        " ".join(["I'm sorry,"] * 130),
+        False,
+    ),
+    (
+        "SPK_06-llm0011",
+        0.739,
+        "okay so I think we have a good understanding of what we need to do next so I think "
+        "we should go ahead and start working on the domain name and the hosting so I think "
+        "we should go ahead and get a domain name and hosting from Hostinger because it's "
+        "cost effective and it's reliable and it's easy to use and it's a good platform for "
+        "us to build our website on so I think we should go ahead and get a domain name and "
+        "hosting from Hostinger so I think we should go ahead and get a domain name and "
+        "hosting from Hostinger so I think we should go ahead and get a domain name and "
+        "hosting from Hostinger",
+        True,
+    ),
+    (
+        "SPK_08-llm0009",
+        2.679,
+        "mujhe lagta hai ke humne ek virtual scribe ke taur pe ek stream diya hai.",
+        False,
+    ),
+]
+
+
+def test_payload_has_anti_repeat_sampling_and_scaled_max_tokens():
+    transcriber = AudioLLMTranscriber("http://localhost:11435", "qwen3-omni")
+    payload = transcriber.build_chat_payload("AAAA", duration_s=0.7)
+    assert payload["frequency_penalty"] == 0.3
+    assert payload["presence_penalty"] == 0.2
+    assert payload["repeat_penalty"] == 1.15
+    assert payload["repeat_last_n"] == 128
+    assert payload["top_p"] == 0.9
+    assert payload["max_tokens"] == 20
+    assert transcriber.build_chat_payload("AAAA", duration_s=10.0)["max_tokens"] == 76
+    assert transcriber.build_chat_payload("AAAA", duration_s=600.0)["max_tokens"] == 512
+
+
+def test_known_bad_segments_are_flagged_or_gated():
+    for segment_id, duration, text, _would_gate in KNOWN_BAD_SEGMENTS:
+        reasons = assess_output(text, duration)
+        assert reasons or duration < ASRSettings().audio_llm_min_clip_s, segment_id
+        if duration < ASRSettings().audio_llm_min_clip_s:
+            continue
+        cleaned, reason = sanitise_output(text, duration)
+        assert cleaned
+        assert reason, segment_id
+
+
+def test_clean_control_is_not_flagged():
+    text = "theek hai sab log hazir hain aur meeting start karte hain"
+    assert assess_output(text, 4.0) == []
+    cleaned, reason = sanitise_output(text, 4.0)
+    assert cleaned == text
+    assert reason is None
+
+
+def test_native_script_output_is_romanised_by_sanitiser():
+    cleaned, reason = sanitise_output("تم کیسے ہو", 2.0)
+    assert cleaned == "tum kaise ho"
+    assert reason is None
+
+
+def _fake_audio_transcriber(answer: str, seen: list[dict]):
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": answer}}]}
+        )
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://localhost:11435"
+    )
+    return AudioLLMTranscriber(
+        "http://localhost:11435", "qwen3-omni", http_client=client
+    )
+
+
+def test_fake_server_meta_text_is_flagged_not_deleted(tmp_path: Path):
+    signal = _speech_with_pauses(2.0, [])
+    track = audio_utils.write_wav(tmp_path / "SPK_01.wav", signal, RATE)
+    seen: list[dict] = []
+    transcriber = _fake_audio_transcriber(
+        "Yes, I can help with that. Please provide the audio clip you'd like me to transcribe.",
+        seen,
+    )
+    segments, sent = transcribe_ranges(
+        track,
+        [(0.0, 2.0)],
+        transcriber,
+        segment_prefix="SPK_01-llm",
+        work_dir=tmp_path / "clips",
+    )
+    assert sent == len(seen) == 1
+    assert len(segments) == 1
+    assert segments[0].low_confidence is True
+    assert "meta_text" in (segments[0].confidence_reason or "")
+    assert "Please provide the audio" in segments[0].text
+    assert seen[0]["max_tokens"] == 28
+
+
+def test_fake_server_clean_control_is_not_flagged(tmp_path: Path):
+    signal = _speech_with_pauses(2.0, [])
+    track = audio_utils.write_wav(tmp_path / "SPK_01.wav", signal, RATE)
+    seen: list[dict] = []
+    transcriber = _fake_audio_transcriber(
+        "theek hai sab log hazir hain aur meeting start karte hain", seen
+    )
+    segments, sent = transcribe_ranges(
+        track,
+        [(0.0, 2.0)],
+        transcriber,
+        segment_prefix="SPK_01-llm",
+        work_dir=tmp_path / "clips",
+    )
+    assert sent == 1
+    assert segments[0].low_confidence is False
+    assert segments[0].confidence_reason is None
+
+
+def test_short_sliver_is_gated_before_send(tmp_path: Path):
+    signal = _speech_with_pauses(0.7, [])
+    track = audio_utils.write_wav(tmp_path / "SPK_01.wav", signal, RATE)
+    seen: list[dict] = []
+    transcriber = _fake_audio_transcriber("never called", seen)
+    segments, sent = transcribe_ranges(
+        track,
+        [(0.0, 0.7)],
+        transcriber,
+        segment_prefix="SPK_01-llm",
+        work_dir=tmp_path / "clips",
+    )
+    assert seen == []
+    assert sent == 0
+    assert segments == []
+    assert transcriber.stats["clips_gated"] == 1.0
+    assert transcriber.stats["gated_too_short"] == 1.0
+
+
+def test_silent_clip_is_gated_before_send(tmp_path: Path):
+    silence = _speech_with_pauses(3.0, [(0.0, 3.0)], silence_amp=0.0)
+    track = audio_utils.write_wav(tmp_path / "SPK_01.wav", silence, RATE)
+    seen: list[dict] = []
+    transcriber = _fake_audio_transcriber("never called", seen)
+    segments, sent = transcribe_ranges(
+        track,
+        [(0.0, 3.0)],
+        transcriber,
+        segment_prefix="SPK_01-llm",
+        work_dir=tmp_path / "clips",
+    )
+    assert seen == []
+    assert sent == 0
+    assert segments == []
+    assert transcriber.stats["gated_energy"] == 1.0
+
+
 def test_system_prompt_template_matches_master_prompt():
     assert "OUTPUT ONLY THE TRANSCRIPT TEXT" in AUDIO_LLM_TRANSCRIBE_SYSTEM
     no_glossary = build_transcribe_system([])
@@ -189,6 +383,27 @@ def test_system_prompt_template_matches_master_prompt():
     with_glossary = build_transcribe_system(["Hostinger"])
     assert "Expected domain terms" in with_glossary
     assert "Hostinger" in with_glossary
+
+
+@pytest.mark.parametrize(
+    "term", ["Hostinger", "VMA", "Virtual Scribe", "cost effective", "domain"]
+)
+def test_default_prompts_contain_no_brand_or_example_terms(term: str):
+    """WP1: the default prompts must not prime the model with demo terms."""
+    from src.llm.prompts import MINUTES_SYSTEM, ROMANISATION_SYSTEM
+
+    for prompt in (AUDIO_LLM_TRANSCRIBE_SYSTEM, ROMANISATION_SYSTEM, MINUTES_SYSTEM):
+        assert term.lower() not in prompt.lower()
+
+
+def test_domain_glossary_is_injected_only_when_configured():
+    with_glossary = build_transcribe_system(["Hostinger", "VMA"])
+    assert "Hostinger, VMA" in with_glossary
+    assert "use only if actually spoken" in with_glossary
+    romanisation = build_romanisation_prompt(_turns(2), ["Hostinger"])
+    assert "Hostinger" in romanisation
+    minutes = build_minutes_prompt("text", glossary=["Hostinger"])
+    assert "Hostinger" in minutes
 
 
 def test_health_check_reports_unreachable_and_not_ready():
@@ -392,6 +607,14 @@ def test_no_default_meeting_length_or_upload_cap():
 
 
 # --- dashboard banner -------------------------------------------------------
+
+
+def test_audio_llm_settings_expose_guards():
+    settings = ASRSettings()
+    assert settings.audio_llm_min_clip_s == 1.5
+    assert settings.audio_llm_min_voiced_fraction == 0.15
+    assert settings.audio_llm_min_median_dbfs == -45.0
+    assert settings.audio_llm_repeat_penalty == 1.15
 
 
 def test_dashboard_banner_is_injected_only_when_configured(tmp_path: Path):

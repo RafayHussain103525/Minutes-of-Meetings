@@ -81,6 +81,11 @@ class DiarizationResult(ContractModel):
     exclusive_turns: list[DiarizationTurn] = Field(default_factory=list)
     overlaps: list[OverlapWindow] = Field(default_factory=list)
     voiceprints: list[Voiceprint] = Field(default_factory=list)
+    # Speakers absorbed by the pyannote merge guard (tiny/low-cohesion clusters).
+    # Reported explicitly so a suppressed speaker is never a silent drop.
+    suppressed_speakers: list[str] = Field(default_factory=list)
+    # Per-speaker voiceprint cohesion on the surviving speakers.
+    speaker_cohesion: dict[str, float] = Field(default_factory=dict)
     embedding_backend: str = "ecapa"
     embedding_model: str | None = None
     diarization_backend: str = "pyannote"

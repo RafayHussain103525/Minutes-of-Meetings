@@ -4,11 +4,17 @@
     python bench/score.py 4ae5785d0771499ab2cfff3e6468ea9d
     python bench/score.py 4ae5785d... --reference eval/golden_dataset/ptt_2026-12-02.reference.json
     python bench/score.py 4ae5785d... --json
+    python bench/score.py 1d9fa5d9... --jobs-dir data-omni-single/jobs
+    python bench/score.py --dry-run
 
 This is the shared yardstick for every package: "tests pass" is not proof, the
 numbers printed here are. It reads only artifacts already on disk, so it costs
 no CPU and can score an old job. Nothing is invented: a metric it cannot read is
 reported as ``n/a``, never as a pass.
+
+Hallucination detectors (WP0): words/sec, repeated 3-grams, assistant meta-text,
+leaked prompt-example terms in short clips, native-script leakage and the
+rule-vs-LLM romanisation count. ``--dry-run`` exits 0 without any weights.
 """
 
 from __future__ import annotations
@@ -31,6 +37,102 @@ _ARABIC = re.compile(r"[\u0600-\u06FF]")
 _DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 _LATIN = re.compile(r"[A-Za-z]")
 _NOT_ALLOWED = re.compile(r"[\u0A00-\u0A7F\u0B80-\u0BFF\u0C00-\u0C7F\u0980-\u09FF\u0D00-\u0D7F\u0E00-\u0E7F\u4E00-\u9FFF]")
+
+# Detector thresholds (kept in one place so the report and the code agree).
+MAX_WORDS_PER_SECOND = 7.0
+MAX_REPETITION_RATIO = 0.6          # share of repeated 3-grams
+META_TEXT_RE = re.compile(
+    r"(please provide the audio|the audio clip contains|i can help with|"
+    r"as an ai\b|i cannot transcribe)",
+    re.IGNORECASE,
+)
+# Terms that used to be hardcoded in the default transcription prompt. They are
+# detectors here, never injected into a prompt: seeing one in a sub-3 s clip is
+# a prompt leak or a hallucination.
+LEAKED_PROMPT_TERMS = (
+    "hostinger",
+    "vma",
+    "virtual scribe",
+    "cost effective",
+    "optimal solution",
+)
+GLOSSARY_ECHO_MAX_DURATION_S = 3.0
+MIN_CLIP_S = 1.5
+SPARSE_MAX_WORDS = 1
+SPARSE_MIN_DURATION_S = 3.5
+KNOWN_BAD_JOB_ID = "1d9fa5d90c94444e8e4555668209b049"
+KNOWN_BAD_SEGMENTS = (
+    "SPK_03-llm0000",
+    "SPK_04-llm0009",
+    "SPK_06-llm0011",
+    "SPK_06-llm0000",
+    "SPK_04-llm0003",
+    "SPK_04-llm0008",
+    "SPK_08-llm0009",
+    "SPK_01-llm0002",
+)
+
+
+def _words(text: str) -> list[str]:
+    return [word for word in re.split(r"\s+", text.strip()) if word]
+
+
+def word_count(text: str) -> int:
+    return len(_words(text))
+
+
+def words_per_second(text: str, duration_s: float) -> float:
+    return word_count(text) / max(float(duration_s), 0.05)
+
+
+def repetition_ratio(text: str) -> float:
+    """Share of repeated 3-grams: 0.0 = all new, 1.0 = one repeated phrase."""
+    words = [word.lower() for word in _words(text)]
+    if len(words) < 3:
+        return 0.0
+    grams = [tuple(words[index : index + 3]) for index in range(len(words) - 2)]
+    repeated = len(grams) - len(set(grams))
+    return repeated / len(grams)
+
+
+def has_native_script(text: str) -> bool:
+    return bool(_ARABIC.search(text) or _DEVANAGARI.search(text))
+
+
+def detect_reasons(
+    text: str, duration_s: float, terms: list[str] | tuple[str, ...] = LEAKED_PROMPT_TERMS
+) -> list[str]:
+    """Per-segment hallucination reasons (empty list = looks sane)."""
+    reasons: list[str] = []
+    if META_TEXT_RE.search(text or ""):
+        reasons.append("meta_text")
+    if repetition_ratio(text or "") > MAX_REPETITION_RATIO:
+        reasons.append("repetition")
+    if words_per_second(text or "", duration_s) > MAX_WORDS_PER_SECOND:
+        reasons.append("words_per_second")
+    lowered = (text or "").lower()
+    if float(duration_s) < GLOSSARY_ECHO_MAX_DURATION_S:
+        for term in terms:
+            term_lower = str(term).strip().lower()
+            if term_lower and term_lower in lowered:
+                reasons.append("glossary_echo")
+                break
+    if (
+        float(duration_s) >= SPARSE_MIN_DURATION_S
+        and 0 < word_count(text or "") <= SPARSE_MAX_WORDS
+    ):
+        reasons.append("sparse_text")
+    return reasons
+
+
+def would_gate(text: str, duration_s: float) -> list[str]:
+    """Clips the provider gate would refuse to send (too short or no speech)."""
+    reasons: list[str] = []
+    if float(duration_s) < MIN_CLIP_S:
+        reasons.append("too_short")
+    if not (text or "").strip():
+        reasons.append("empty")
+    return reasons
 
 
 def _load(path: Path) -> dict | None:
@@ -187,6 +289,61 @@ def score_job(job_id: str, reference: dict | None, jobs_dir: Path) -> dict:
     actions = (mom or {}).get("action_items") or []
     fallback_summary = summary.lower().startswith("the local llm was unavailable")
 
+    # --- hallucination detectors on the saved transcript -------------------
+    detector_counts: dict[str, int] = {}
+    detector_segments: list[dict] = []
+    known_bad: list[dict] = []
+    caught_bad = 0
+    other_detected: list[str] = []
+    for segment in segments:
+        segment_id = str(segment.get("segment_id") or "")
+        text = str(segment.get("text") or "")
+        duration = float(segment.get("end") or 0.0) - float(segment.get("start") or 0.0)
+        reasons = detect_reasons(text, duration)
+        gate = would_gate(text, duration)
+        for reason in reasons:
+            detector_counts[reason] = detector_counts.get(reason, 0) + 1
+        if reasons or segment.get("low_confidence") or gate:
+            detector_segments.append(
+                {
+                    "segment_id": segment_id,
+                    "duration_s": round(duration, 3),
+                    "low_confidence": bool(segment.get("low_confidence")),
+                    "artifact_reason": segment.get("confidence_reason"),
+                    "detector_reasons": reasons,
+                    "gate_reasons": gate,
+                }
+            )
+            if segment_id not in KNOWN_BAD_SEGMENTS:
+                other_detected.append(segment_id)
+        if job_id == KNOWN_BAD_JOB_ID and segment_id in KNOWN_BAD_SEGMENTS:
+            caught = bool(reasons) or bool(segment.get("low_confidence")) or bool(gate)
+            caught_bad += int(caught)
+            known_bad.append(
+                {
+                    "segment_id": segment_id,
+                    "duration_s": round(duration, 3),
+                    "caught": caught,
+                    "detector_reasons": reasons,
+                    "gate_reasons": gate,
+                    "low_confidence": bool(segment.get("low_confidence")),
+                }
+            )
+    turns_dialogue = dialogue.get("turns") or []
+    native_turns = [
+        str(turn.get("turn_id") or "")
+        for turn in turns_dialogue
+        if has_native_script(str(turn.get("text_roman") or ""))
+    ]
+    source_counts: dict[str, int] = {}
+    for turn in turns_dialogue:
+        source = str(turn.get("text_roman_source") or "none")
+        source_counts[source] = source_counts.get(source, 0) + 1
+    mom_text = json.dumps(mom or {}, ensure_ascii=False).lower()
+    transcript_text = " ".join(texts).lower()
+    flagged_turns = sum(1 for turn in turns_dialogue if turn.get("low_confidence"))
+    simultaneous_turns = sum(1 for turn in turns_dialogue if turn.get("simultaneous"))
+
     result = {
         "job_id": job_id,
         "speakers_detected": len(diarization.get("speakers") or []) or transcript.get("tracks") and len(tracks) or None,
@@ -213,6 +370,21 @@ def score_job(job_id: str, reference: dict | None, jobs_dir: Path) -> dict:
         "asr_warnings": transcript.get("warnings") or [],
         "stages": {name: stage["status"] for name, stage in stages.items()},
         "stage_metrics": {name: stage["metrics"] for name, stage in stages.items() if stage["metrics"]},
+        # WP0 detector block (before/after yardstick).
+        "detector_counts": detector_counts,
+        "detected_segments": len(detector_segments),
+        "other_segments_detected": other_detected[:20],
+        "known_bad_caught": caught_bad,
+        "known_bad_total": len(known_bad),
+        "known_bad": known_bad,
+        "dialogue_turns": len(turns_dialogue),
+        "flagged_turns": flagged_turns,
+        "overlapping_turns": simultaneous_turns,
+        "native_script_turns": native_turns,
+        "native_script_turn_count": len(native_turns),
+        "romanisation_sources": source_counts,
+        "hostinger_mentions_transcript": transcript_text.count("hostinger"),
+        "hostinger_mentions_mom": mom_text.count("hostinger"),
     }
     if reference:
         result["phrases"] = score_phrases(reference, tracks)
@@ -253,6 +425,16 @@ def render(result: dict, reference: dict | None) -> str:
     lines.append(f"| action items | {result['mom_action_items']} | n/a |")
     lines.append(f"| decisions | {result['mom_decisions']} | n/a |")
     lines.append(f"| asr language | {result['asr_language']} | ur/hi/auto (never pa) |")
+    lines.append(f"| flagged turns (dialogue) | {result['flagged_turns']}/{result['dialogue_turns']} | every visibly wrong turn |")
+    lines.append(f"| overlapping turns | {result['overlapping_turns']} | reported honestly |")
+    lines.append(f"| native-script turns in dialogue | {result['native_script_turn_count']} {result['native_script_turns']} | 0 |")
+    lines.append(f"| romanisation sources | {result['romanisation_sources']} | rule never worse than baseline |")
+    lines.append(f"| Hostinger mentions: transcript / mom.json | {result['hostinger_mentions_transcript']} / {result['hostinger_mentions_mom']} | 0 / 0 |")
+    lines.append(f"| detector matches | {result['detected_segments']} {result['detector_counts']} | every known-bad segment |")
+    lines.append(
+        f"| known-bad segments caught | {result['known_bad_caught']}/{result['known_bad_total']} "
+        "| 8/8 on baseline job |"
+    )
     if reference:
         lines.append(f"| reference phrases found | {result['phrases_found']}/{result['phrases_total']} | 4/4 |")
     lines.append("")
@@ -265,6 +447,19 @@ def render(result: dict, reference: dict | None) -> str:
             lines.append(
                 f"| {phrase['id']} | {phrase['at_s']} s | {phrase['roman']} | "
                 f"{'yes' if phrase['found'] else 'no'} | {phrase['best_ratio']} | {phrase['best_speaker']} |"
+            )
+        lines.append("")
+    if result.get("known_bad"):
+        lines.append("## known-bad replay")
+        lines.append("")
+        lines.append("| segment | duration s | caught | detector reasons | gate reasons |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for item in result["known_bad"]:
+            lines.append(
+                f"| {item['segment_id']} | {item['duration_s']} | "
+                f"{'yes' if item['caught'] else 'NO'} | "
+                f"{', '.join(item['detector_reasons']) or '-'} | "
+                f"{', '.join(item['gate_reasons']) or '-'} |"
             )
         lines.append("")
     lines.append("## stages")
@@ -285,11 +480,38 @@ def render(result: dict, reference: dict | None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job_id")
+    parser.add_argument("job_id", nargs="?")
     parser.add_argument("--jobs-dir", type=Path, default=PROJECT_ROOT / "data" / "jobs")
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print detector thresholds and exit 0 without loading weights or a job",
+    )
     args = parser.parse_args(argv)
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "max_words_per_second": MAX_WORDS_PER_SECOND,
+                    "max_repetition_ratio": MAX_REPETITION_RATIO,
+                    "meta_text": META_TEXT_RE.pattern,
+                    "leaked_prompt_terms": list(LEAKED_PROMPT_TERMS),
+                    "glossary_echo_max_duration_s": GLOSSARY_ECHO_MAX_DURATION_S,
+                    "min_clip_s": MIN_CLIP_S,
+                    "sparse_min_duration_s": SPARSE_MIN_DURATION_S,
+                    "sparse_max_words": SPARSE_MAX_WORDS,
+                    "known_bad_job_id": KNOWN_BAD_JOB_ID,
+                    "known_bad_segments": list(KNOWN_BAD_SEGMENTS),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if not args.job_id:
+        parser.error("job_id is required unless --dry-run is used")
 
     reference = _load(args.reference) if args.reference.is_file() else None
     if reference is None:

@@ -759,6 +759,13 @@ class TranscribeStage(BaseStage):
             max_tokens=cfg.audio_llm_max_tokens,
             reasoning_effort=cfg.audio_llm_reasoning_effort,
             timeout_s=cfg.audio_llm_timeout_s,
+            frequency_penalty=cfg.audio_llm_frequency_penalty,
+            presence_penalty=cfg.audio_llm_presence_penalty,
+            repeat_penalty=cfg.audio_llm_repeat_penalty,
+            repeat_last_n=cfg.audio_llm_repeat_last_n,
+            top_p=cfg.audio_llm_top_p,
+            tokens_per_second=cfg.audio_llm_tokens_per_second,
+            max_tokens_floor=cfg.audio_llm_max_tokens_floor,
         )
         # Fail fast with the real reason (server down / still loading) before
         # spending minutes of CPU on the first clip.
@@ -812,6 +819,9 @@ class TranscribeStage(BaseStage):
                     soft_max_s=cfg.audio_llm_chunk_soft_max_s,
                     hard_max_s=cfg.audio_llm_chunk_hard_max_s,
                     edge_pad_s=cfg.audio_llm_chunk_edge_pad_s,
+                    min_clip_s=cfg.audio_llm_min_clip_s,
+                    min_voiced_fraction=cfg.audio_llm_min_voiced_fraction,
+                    min_median_dbfs=cfg.audio_llm_min_median_dbfs,
                 )
             except AudioLLMError as exc:
                 self.log.error(
@@ -824,6 +834,7 @@ class TranscribeStage(BaseStage):
                     f"audio model {cfg.audio_llm_model} failed: {exc}"
                 ) from exc
             clips += sent
+            flagged_count = sum(1 for segment in segments if segment.low_confidence)
             tracks.append(
                 SpeakerTranscript(
                     speaker_id=track.speaker_id,
@@ -831,7 +842,7 @@ class TranscribeStage(BaseStage):
                     language=language,
                     segments=segments,
                     mean_logprob=None,
-                    low_confidence_segments=0,
+                    low_confidence_segments=flagged_count,
                 )
             )
             self.log.info(
@@ -844,13 +855,41 @@ class TranscribeStage(BaseStage):
         empty = [track.speaker_id for track in tracks if not track.segments]
         if empty:
             self.warn(f"no speech recognised for {empty}")
+        all_segments = [segment for track in tracks for segment in track.segments]
+        flagged_segments = [segment for segment in all_segments if segment.low_confidence]
+        flag_reasons: dict[str, int] = {}
+        for segment in flagged_segments:
+            for token in (segment.confidence_reason or "unknown").split(","):
+                flag_reasons[token] = flag_reasons.get(token, 0) + 1
+        gated = int(transcriber.stats.get("clips_gated", 0.0))
+        if gated:
+            detail = ", ".join(
+                f"{key.removeprefix('gated_')}={int(value)}"
+                for key, value in sorted(transcriber.stats.items())
+                if key.startswith("gated_") and value > 0
+            )
+            self.warn(
+                f"{gated} clip(s) were gated before the model call ({detail or 'short/silent'})"
+            )
+        if flagged_segments:
+            detail = ", ".join(f"{name}={count}" for name, count in sorted(flag_reasons.items()))
+            self.warn(
+                f"{len(flagged_segments)} segment(s) failed the audio-LLM output check "
+                f"({detail}); kept verbatim and flagged"
+            )
         self.metrics.update(
             tracks=float(len(tracks)),
-            segments=float(sum(len(track.segments) for track in tracks)),
+            segments=float(len(all_segments)),
             clips=float(clips),
             audio_s=round(transcriber.stats["audio_s"], 1),
+            clips_gated=float(gated),
+            clips_flagged=float(len(flagged_segments)),
+            low_confidence_segments=float(len(flagged_segments)),
             audio_llm=1.0,
             glossary_terms=float(len(glossary)),
+        )
+        self.metrics.update(
+            {f"low_confidence_{name}": float(count) for name, count in sorted(flag_reasons.items())}
         )
         if transcriber.stats["wall_s"] > 0:
             self.metrics["audio_llm_real_time_factor"] = round(
